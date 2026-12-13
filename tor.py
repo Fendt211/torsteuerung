@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from flask import Flask, request, session, redirect, g, jsonify, abort, render_template_string, Response
 from werkzeug.security import generate_password_hash, check_password_hash
 
-VERSION = "2026.12.13-18"
+VERSION = "2026.12.13-21"
 UPDATE_STANDARD = "https://raw.githubusercontent.com/Fendt211/torsteuerung/main/tor.py"
 HIER = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HIER, "tor.db")
@@ -1059,9 +1059,13 @@ def konto():
             db().execute("UPDATE benutzer SET schluessel=NULL, schluessel_tip=NULL WHERE id=?", (g.user["id"],))
             db().commit()
             meldung = "<p class='ok'>Schlüssel gelöscht – Kurzbefehle gehen nicht mehr.</p>"
+        elif art == "push" and push_darf(g.user) and request.form.get("aktion") == "test":
+            g.push_eingabe = (g.user["id"], request.form.get("po_key", "").strip())
+            meldung = push_test_meldung(request.form.get("po_key", ""), g.user["po_key"])
         elif art == "push" and push_darf(g.user):
             key = request.form.get("po_key", "").strip()
             if key and not re.fullmatch(r"[A-Za-z0-9]{20,40}", key):
+                g.push_eingabe = (g.user["id"], key)
                 meldung = "<p class='fehler'>Der Pushover-User-Key besteht aus Buchstaben und Zahlen (30 Zeichen) – bitte genau so aus der Pushover-App kopieren.</p>"
             else:
                 db().execute("UPDATE benutzer SET po_key=? WHERE id=?", (key or None, g.user["id"]))
@@ -1084,6 +1088,26 @@ def konto():
 {kurzbefehl_hilfe(neuer)}"""
     return seite("Mein Konto", inhalt)
 
+def push_eingabe_wert(uid, gespeichert):
+    """Nach „Test senden“ bleibt das, was gerade eingetippt wurde, im Feld stehen (sonst wäre es nach dem Test weg)."""
+    pe = g.get("push_eingabe")
+    return pe[1] if pe and pe[0] == uid else (gespeichert or "")
+
+def push_test_meldung(key, gespeichert_key=""):
+    """Testnachricht an einen User Key schicken (auch wenn er noch nicht gespeichert ist). Gibt die Meldung (HTML) zurück."""
+    token, key = meta_get("po_token").strip(), (key or "").strip()
+    if not token:
+        return "<p class='fehler'>Pushover ist noch nicht eingerichtet – der Admin trägt unter Einstellungen den App-Token ein.</p>"
+    if not key:
+        return "<p class='fehler'>Bitte zuerst den Pushover User Key eintragen.</p>"
+    if not re.fullmatch(r"[A-Za-z0-9]{20,40}", key):
+        return "<p class='fehler'>Der Pushover-User-Key besteht aus Buchstaben und Zahlen (30 Zeichen) – bitte genau so aus der Pushover-App kopieren.</p>"
+    ok, msg = push_senden(token, key, "Torsteuerung", "✅ Test – Pushover funktioniert.", app_adresse()[0])
+    if not ok:
+        return f"<p class='fehler'>Pushover meldet: {esc(msg)}</p>"
+    hinweis = " Der Key ist noch nicht gespeichert – dafür „Speichern“ drücken." if key != (gespeichert_key or "").strip() else ""
+    return f"<p class='ok'>Test gesendet – ist die Nachricht auf dem Handy angekommen?{hinweis}</p>"
+
 def push_darf(u):
     """Wer Push-Meldungen bekommen darf: Admins immer, sonst nur wer vom Admin etwas zugeteilt bekam."""
     return bool(u["admin"]) or bool(db().execute("SELECT 1 FROM melden WHERE empf=?", (u["id"],)).fetchone())
@@ -1100,9 +1124,9 @@ def push_kasten(u):
         return ""
     kein_token = "" if meta_get("po_token").strip() else "<p class='fehler'>Pushover ist noch nicht eingerichtet (der Admin trägt unter Einstellungen den App-Token ein).</p>"
     return f"""<form method="post" class="box"><b>Push-Meldungen aufs Handy (Pushover)</b><input type="hidden" name="art" value="push">{kein_token}
-<label>Mein Pushover User Key <span class="muted">(aus der Pushover-App)</span></label><input name="po_key" value="{esc(u['po_key'] or '')}" autocapitalize="off" autocorrect="off" spellcheck="false">
+<label>Mein Pushover User Key <span class="muted">(aus der Pushover-App)</span></label><input name="po_key" value="{esc(push_eingabe_wert(u['id'], u['po_key']))}" autocapitalize="off" autocorrect="off" spellcheck="false">
 <p class="muted">Du bekommst Meldungen, wenn das Tor bedient wird von: <b>{esc(push_quellen_text(u['id']))}</b>. {'Das stellst du unter „Benutzer“ ein.' if u['admin'] else 'Das legt der Admin für dich fest.'} Eigene Bewegungen werden dir nicht gemeldet.</p>
-<p><button>Speichern</button></p></form>"""
+<div class="zeile"><button name="aktion" value="speichern">Speichern</button><button class="grau" name="aktion" value="test">Test senden</button></div></form>"""
 
 def push_box_admin(u, alle):
     """Benutzer-Seite (Admin): für jeden Benutzer einstellen, wessen Torbewegungen ihm aufs Handy gemeldet werden."""
@@ -1118,8 +1142,8 @@ def push_box_admin(u, alle):
 {haken('gaeste', 'Gästen')}{haken('normal', 'allen normalen Benutzern')}{haken('admins', 'allen Admins')}
 {'<p class="muted" style="margin:8px 0 4px">oder nur von bestimmten Benutzern:</p>' + einzeln if einzeln else ''}
 <label>Pushover User Key von {esc(u['name'])} <span class="muted">(kann er auch selbst unter „Mein Konto“ eintragen)</span></label>
-<input name="po_key" value="{esc(u['po_key'] or '')}" autocapitalize="off" autocorrect="off" spellcheck="false">
-<p><button class="grau">Push speichern</button></p></form>"""
+<input name="po_key" value="{esc(push_eingabe_wert(u['id'], u['po_key']))}" autocapitalize="off" autocorrect="off" spellcheck="false">
+<div class="zeile" style="margin-top:8px"><button class="grau" name="aktion" value="speichern">Push speichern</button><button class="grau" name="aktion" value="test">Test senden</button></div></form>"""
 
 # ---------- Benutzer und Einstellungen (nur Admin, auf dem Server geprüft) – wie in der Maschinen-App ----------
 @app.route("/verwaltung")
@@ -1168,7 +1192,11 @@ def benutzer():
             key = f.get("po_key", "").strip()
             if not ziel:
                 pass
+            elif f.get("aktion") == "test":
+                g.push_eingabe = (ziel["id"], key)
+                meldung = push_test_meldung(key, ziel["po_key"])
             elif key and not re.fullmatch(r"[A-Za-z0-9]{20,40}", key):
+                g.push_eingabe = (ziel["id"], key)
                 meldung = "<p class='fehler'>Der Pushover-User-Key besteht aus Buchstaben und Zahlen (30 Zeichen).</p>"
             else:
                 gueltig = {"gaeste", "normal", "admins"} | {f"u:{r[0]}" for r in db().execute("SELECT id FROM benutzer WHERE id!=?", (ziel["id"],))}
@@ -1233,22 +1261,30 @@ def einstellungen():
                 if adr and not re.fullmatch(r"https://[a-z0-9.-]+(:\d+)?", adr.lower()):
                     raise ValueError
                 meta_set("adresse", adr)
-                if f.get("po_token", "").strip():
-                    if not re.fullmatch(r"[A-Za-z0-9]{20,40}", f["po_token"].strip()):
-                        raise ValueError
-                    meta_set("po_token", f["po_token"].strip())
                 meldung = "<p class='ok'>Gespeichert.</p>"
             except ValueError:
-                meldung = "<p class='fehler'>Bitte gültige Werte eingeben (PKW 3–60 s, Automatik 1–30 min, Tastendruck 100–2000 ms, Pause 0–2000 ms, Adresse mit https://, Pushover-Token aus Buchstaben und Zahlen).</p>"
-        elif art == "push_test":
+                meldung = "<p class='fehler'>Bitte gültige Werte eingeben (PKW 3–60 s, Automatik 1–30 min, Tastendruck 100–2000 ms, Pause 0–2000 ms, Adresse mit https://).</p>"
+        elif art == "push":
+            tok, gespeichert = f.get("po_token", "").strip(), meta_get("po_token").strip()
+            g.push_token = tok if (f.get("aktion") == "test" or (tok and not re.fullmatch(r"[A-Za-z0-9]{20,40}", tok))) else ""
             key = (db().execute("SELECT po_key FROM benutzer WHERE id=?", (g.user["id"],)).fetchone()[0] or "").strip()
-            if not meta_get("po_token").strip():
-                meldung = "<p class='fehler'>Zuerst unten den Pushover-App-Token speichern.</p>"
-            elif not key:
-                meldung = "<p class='fehler'>Zuerst unter „Mein Konto“ deinen Pushover User Key eintragen.</p>"
+            if tok and not re.fullmatch(r"[A-Za-z0-9]{20,40}", tok):
+                meldung = "<p class='fehler'>Der App-Token besteht aus Buchstaben und Zahlen (30 Zeichen) – bitte genau so von pushover.net kopieren.</p>"
+            elif f.get("aktion") == "test":
+                if not (tok or gespeichert):
+                    meldung = "<p class='fehler'>Zuerst den App-Token eintragen.</p>"
+                elif not key:
+                    meldung = "<p class='fehler'>Zuerst unter „Mein Konto“ deinen Pushover User Key eintragen.</p>"
+                else:
+                    ok, msg = push_senden(tok or gespeichert, key, "Torsteuerung", "✅ Test – Pushover funktioniert.", app_adresse()[0])
+                    hinweis = " Der Token ist noch nicht gespeichert – dafür „Speichern“ drücken." if ok and tok and tok != gespeichert else ""
+                    meldung = (f"<p class='ok'>Test gesendet – ist die Nachricht auf dem Handy angekommen?{hinweis}</p>" if ok
+                               else f"<p class='fehler'>Pushover meldet: {esc(msg)}</p>")
+            elif tok:
+                meta_set("po_token", tok)
+                meldung = "<p class='ok'>Token gespeichert.</p>"
             else:
-                ok, msg = push_senden(meta_get("po_token").strip(), key, "Torsteuerung", "✅ Test – Pushover funktioniert.", app_adresse()[0])
-                meldung = f"<p class='{'ok' if ok else 'fehler'}'>{'Test gesendet – ist die Nachricht angekommen?' if ok else 'Pushover meldet: ' + esc(msg)}</p>"
+                meldung = "<p class='ok'>Token unverändert.</p>" if gespeichert else "<p class='fehler'>Bitte den App-Token eintragen.</p>"
         db().commit()
         if art == "einstellungen":
             protokoll(g.user["name"], "Einstellungen geändert")
@@ -1262,9 +1298,12 @@ def einstellungen():
 <label>Pause zwischen Tor-Taste und Hoch/Stopp/Runter (Millisekunden)</label><input name="pause_ms" inputmode="numeric" value="{pa}">
 <label>Schriftzug unten am Handsender</label><input name="schild" value="{esc(meta_get('schild', 'TOR'))}" maxlength="16">
 <label>Adresse von unterwegs (für Gast-Links und den Kurzbefehl-Link in „Mein Konto“; leer = automatisch)</label><input name="adresse" placeholder="https://torsteuerung.xxxx.myfritz.net" value="{esc(meta_get('adresse'))}">
-<label>Pushover App-Token {'<span class="ok">(gespeichert)</span>' if meta_get("po_token").strip() else '<span class="muted">(noch nicht eingetragen)</span>'} <span class="muted">– derselbe wie in der Maschinen-App geht auch; leer lassen = unverändert</span></label><input type="password" name="po_token" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="App-Token von pushover.net">
 <p><button>Speichern</button></p></form>
-<form method="post" class="box"><input type="hidden" name="art" value="push_test"><b>Push testen</b><p class="muted">Schickt eine Testnachricht an deinen Pushover User Key (siehe „Mein Konto“). Wen du beobachtest, stellst du dort ein.</p><p><button class="grau">Test senden</button></p></form>
+<form method="post" class="box"><input type="hidden" name="art" value="push"><b>Push-Meldungen (Pushover)</b>
+<label>App-Token {'<span class="ok">(gespeichert)</span>' if meta_get("po_token").strip() else '<span class="muted">(noch nicht eingetragen)</span>'} <span class="muted">– derselbe wie in der Maschinen-App geht auch; leer lassen = unverändert</span></label>
+<input type="password" name="po_token" value="{esc(g.get('push_token', ''))}" autocomplete="off" autocapitalize="off" spellcheck="false" data-1p-ignore data-lpignore="true" placeholder="App-Token von pushover.net">
+<p class="muted">„Test senden“ schickt eine Nachricht an deinen Pushover User Key (siehe „Mein Konto“) – mit dem Token oben, auch wenn er noch nicht gespeichert ist. Wer welche Meldungen bekommt, stellst du unter „Benutzer“ ein.</p>
+<div class="zeile"><button name="aktion" value="speichern">Speichern</button><button class="grau" name="aktion" value="test">Test senden</button></div></form>
 {update_kasten()}
 <p class="muted">Version {VERSION}{' · Simulationsmodus (keine Relais)' if steuerung().relais.sim else ''}</p>
 {f'<p class="fehler">Relais-Fehler: {esc(steuerung().relais.fehler)}</p>' if steuerung().relais.fehler else ''}"""
