@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from flask import Flask, request, session, redirect, g, jsonify, abort, render_template_string, Response
 from werkzeug.security import generate_password_hash, check_password_hash
 
-VERSION = "2026.12.13-15"
+VERSION = "2026.12.13-18"
 UPDATE_STANDARD = "https://raw.githubusercontent.com/Fendt211/torsteuerung/main/tor.py"
 HIER = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HIER, "tor.db")
@@ -400,7 +400,8 @@ RAHMEN = """<!doctype html><html lang="de"><head><meta charset="utf-8">
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 body{margin:0;min-height:100vh;background:radial-gradient(ellipse at 50% 0%,#2b3236,#121516 70%);color:#e9edee;
  font:16px/1.45 -apple-system,system-ui,"Segoe UI",sans-serif;padding:env(safe-area-inset-top) 16px calc(24px + env(safe-area-inset-bottom))}
-a{color:#7fd49a}
+a{color:#7fd49a;text-decoration:none}
+.back{color:#a9b4b8;font-size:15px;display:inline-block;padding:4px 0}
 .seite{max-width:520px;margin:0 auto;padding-top:18px}
 h1{font-size:24px;margin:10px 0 14px}
 .box{background:#1e2427;border:1px solid #2f383c;border-radius:16px;padding:16px;margin:12px 0}
@@ -411,6 +412,16 @@ button,.btn{display:inline-block;font:600 16px system-ui,sans-serif;padding:12px
 .btn.grau,button.grau{background:#3a4549}.btn.rot,button.rot{background:#a33a30}
 .zeile{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .muted{color:#93a0a5;font-size:14px}.fehler{color:#ff8a80}.ok{color:#7fd49a}
+/* Meldungen wie in der Maschinen-App: farbige Hinweiskästen direkt am Knopf */
+p.ok,div.ok,p.fehler,div.fehler{border-radius:12px;padding:10px 12px;font-size:14px;margin:10px 0;animation:hinweis .35s ease-out}
+p.ok,div.ok{background:#183524;color:#9fd9b2}
+p.fehler,div.fehler{background:#3d1a17;border:1px solid #6b2a24;color:#f5b5ad}
+@keyframes hinweis{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:none}}
+/* Sofortige Rückmeldung beim Antippen aller Knöpfe und Links */
+button,.btn,a.back{transition:transform .08s,filter .08s,opacity .08s}
+button:active,.btn:active{transform:scale(.97);filter:brightness(1.25)}
+a.back:active{opacity:.45}
+button.wartet{opacity:.65;cursor:progress}
 table{width:100%;border-collapse:collapse;font-size:14px}td,th{padding:6px 4px;border-bottom:1px solid #2f383c;text-align:left;vertical-align:top}
 code{background:#121718;padding:2px 6px;border-radius:6px;word-break:break-all}
 </style></head><body><div id="ptr" style="position:fixed;left:0;right:0;top:0;text-align:center;color:#a9b4b8;font-size:14px;padding-top:calc(6px + env(safe-area-inset-top));transform:translateY(-60px);transition:transform .2s;z-index:9;pointer-events:none">↓ Zum Neuladen ziehen</div><div class="seite">{{ inhalt|safe }}</div>
@@ -420,6 +431,8 @@ code{background:#121718;padding:2px 6px;border-radius:6px;word-break:break-all}
 (function(){
   if (!window.fetch || !window.DOMParser || window.__ohneNeuladen) return;
   window.__ohneNeuladen = true;
+  function formschluessel(fm){ var w = function(n){ var i = fm.querySelector('[name=' + n + ']'); return i ? i.value : ''; };
+    return [fm.getAttribute('action') || '', w('art'), w('uid'), w('gid')].join('|'); }
   document.addEventListener('submit', function(e){
     var f = e.target, sub = e.submitter;
     if (e.defaultPrevented || f.dataset.normal !== undefined || (f.method || '').toLowerCase() !== 'post') return;
@@ -429,7 +442,10 @@ code{background:#121718;padding:2px 6px;border-radius:6px;word-break:break-all}
     var daten = new FormData(f);
     if (sub && sub.name) daten.append(sub.name, sub.value);
     var knoepfe = f.querySelectorAll('button'); knoepfe.forEach(function(b){ b.disabled = true; });
-    var normal = function(){ knoepfe.forEach(function(b){ b.disabled = false; }); f.dataset.normal = ''; HTMLFormElement.prototype.submit.call(f); };
+    var tb = (sub && sub.tagName === 'BUTTON') ? sub : f.querySelector('button'), tb_alt = tb ? tb.textContent : '';
+    if (tb) { tb.classList.add('wartet'); tb.textContent = 'Moment …'; }   /* sofort sichtbar: es passiert etwas */
+    var fkey = formschluessel(f);
+    var normal = function(){ knoepfe.forEach(function(b){ b.disabled = false; }); if (tb) { tb.classList.remove('wartet'); tb.textContent = tb_alt; } f.dataset.normal = ''; HTMLFormElement.prototype.submit.call(f); };
     fetch(ziel.href, {method: 'POST', body: daten, credentials: 'same-origin'}).then(function(r){
       var url = new URL(r.url || ziel.href);
       if (url.pathname !== location.pathname) { location.assign(r.url); return; }
@@ -441,7 +457,11 @@ code{background:#121718;padding:2px 6px;border-radius:6px;word-break:break-all}
         alt.innerHTML = inhalt.innerHTML;
         alt.querySelectorAll('script').forEach(function(a){ var b = document.createElement('script'); b.textContent = a.textContent; a.replaceWith(b); });
         window.scrollTo(0, y);
-        var m = alt.querySelector('.ok, .fehler');
+        /* Meldung (steht oben auf der Seite) direkt unter den gedrückten Knopf setzen – wie in der Maschinen-App */
+        var m = alt.querySelector(':scope > p.ok, :scope > p.fehler');
+        var ziel_f = Array.prototype.find.call(alt.querySelectorAll('form'), function(x){ return formschluessel(x) === fkey; });
+        if (m && ziel_f) { if (ziel_f.classList.contains('zeile')) ziel_f.insertAdjacentElement('afterend', m); else ziel_f.appendChild(m); }
+        if (!m) m = alt.querySelector('.ok, .fehler');
         if (m) { var rr = m.getBoundingClientRect(); if (rr.top < 0 || rr.bottom > innerHeight) m.scrollIntoView({block: 'center'}); }
       });
     }).catch(normal);
@@ -678,8 +698,12 @@ def tor_push(quelle, akteur_id, wer, text):
         token = meta_get("po_token").strip()
         if not token:
             return
-        zeilen = db().execute("""SELECT DISTINCT b.po_key FROM melden m JOIN benutzer b ON b.id=m.empf
-            WHERE m.quelle=? AND trim(COALESCE(b.po_key,''))!='' AND b.id IS NOT ?""", (quelle, akteur_id)).fetchall()
+        quellen = [quelle]
+        if quelle.startswith("u:"):          # Gruppen: „alle normalen Benutzer“ / „alle Admins“
+            a = db().execute("SELECT admin FROM benutzer WHERE id=?", (quelle[2:],)).fetchone()
+            quellen.append("admins" if a and a[0] else "normal")
+        zeilen = db().execute(f"""SELECT DISTINCT b.po_key FROM melden m JOIN benutzer b ON b.id=m.empf
+            WHERE m.quelle IN ({','.join('?' * len(quellen))}) AND trim(COALESCE(b.po_key,''))!='' AND b.id IS NOT ?""", (*quellen, akteur_id)).fetchall()
         keys = [z[0].strip() for z in zeilen]
         if keys:
             threading.Thread(target=_push_thread, daemon=True, args=(
@@ -1066,6 +1090,7 @@ def push_darf(u):
 
 def push_quellen_text(uid):
     namen = {f"u:{r['id']}": r["name"] for r in db().execute("SELECT id,name FROM benutzer")}
+    namen.update({"normal": "alle normalen Benutzer", "admins": "alle Admins"})
     liste = [("Gäste" if q == "gaeste" else namen.get(q)) for (q,) in db().execute("SELECT quelle FROM melden WHERE empf=?", (uid,))]
     return ", ".join(sorted(x for x in liste if x)) or "nichts"
 
@@ -1080,20 +1105,18 @@ def push_kasten(u):
 <p><button>Speichern</button></p></form>"""
 
 def push_box_admin(u, alle):
-    """Benutzer-Seite (Admin): für jeden Benutzer einstellen, wessen Torbewegungen er aufs Handy gemeldet bekommt."""
+    """Benutzer-Seite (Admin): für jeden Benutzer einstellen, wessen Torbewegungen ihm aufs Handy gemeldet werden."""
     beob = {r[0] for r in db().execute("SELECT quelle FROM melden WHERE empf=?", (u["id"],))}
-    def haken(q, text, adm=None):
-        da = f' data-adm="{adm}"' if adm is not None else ""
-        return (f'<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="quelle" value="{esc(q)}"{da} '
+    def haken(q, text):
+        return (f'<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="quelle" value="{esc(q)}" '
                 f'style="width:auto" {"checked" if q in beob else ""}> {esc(text)}</label>')
-    leute = "".join(haken(f"u:{x['id']}", x["name"] + (" (Admin)" if x["admin"] else ""), 1 if x["admin"] else 0) for x in alle if x["id"] != u["id"])
+    einzeln = "".join(haken(f"u:{x['id']}", x["name"] + (" (Admin)" if x["admin"] else "")) for x in alle if x["id"] != u["id"])
     return f"""<form method="post" style="margin-top:8px;border-top:1px solid #333;padding-top:8px"><input type="hidden" name="art" value="push_user"><input type="hidden" name="uid" value="{u['id']}">
-<b>Push-Meldungen an {esc(u['name'])}</b> <span class="muted">– bei Torbewegung von:</span>
-{haken('gaeste', 'Gästen')}{leute or '<div class="muted">Keine anderen Benutzer.</div>'}
-<div class="zeile" style="margin:6px 0">
-<button type="button" class="grau" data-preset="alle" style="padding:6px 10px;min-height:36px">Alle</button>
-<button type="button" class="grau" data-preset="normal" style="padding:6px 10px;min-height:36px">Nur normale Benutzer</button>
-<button type="button" class="grau" data-preset="keine" style="padding:6px 10px;min-height:36px">Keine</button></div>
+<b>Push-Meldungen aufs Handy von {esc(u['name'])}</b>
+<p class="muted" style="margin:4px 0 6px">{esc(u['name'])} bekommt eine Nachricht, wenn das Tor bedient wird von (mehrere möglich):</p>
+<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="keine" value="1" style="width:auto" {"" if beob else "checked"}> keine Meldungen</label>
+{haken('gaeste', 'Gästen')}{haken('normal', 'allen normalen Benutzern')}{haken('admins', 'allen Admins')}
+{'<p class="muted" style="margin:8px 0 4px">oder nur von bestimmten Benutzern:</p>' + einzeln if einzeln else ''}
 <label>Pushover User Key von {esc(u['name'])} <span class="muted">(kann er auch selbst unter „Mein Konto“ eintragen)</span></label>
 <input name="po_key" value="{esc(u['po_key'] or '')}" autocapitalize="off" autocorrect="off" spellcheck="false">
 <p><button class="grau">Push speichern</button></p></form>"""
@@ -1148,8 +1171,8 @@ def benutzer():
             elif key and not re.fullmatch(r"[A-Za-z0-9]{20,40}", key):
                 meldung = "<p class='fehler'>Der Pushover-User-Key besteht aus Buchstaben und Zahlen (30 Zeichen).</p>"
             else:
-                gueltig = {"gaeste"} | {f"u:{r[0]}" for r in db().execute("SELECT id FROM benutzer WHERE id!=?", (ziel["id"],))}
-                gewaehlt = [q for q in dict.fromkeys(f.getlist("quelle")) if q in gueltig]
+                gueltig = {"gaeste", "normal", "admins"} | {f"u:{r[0]}" for r in db().execute("SELECT id FROM benutzer WHERE id!=?", (ziel["id"],))}
+                gewaehlt = [] if f.get("keine") else [q for q in dict.fromkeys(f.getlist("quelle")) if q in gueltig]
                 db().execute("UPDATE benutzer SET po_key=? WHERE id=?", (key or None, ziel["id"]))
                 db().execute("DELETE FROM melden WHERE empf=?", (ziel["id"],))
                 db().executemany("INSERT INTO melden(empf,quelle) VALUES(?,?)", [(ziel["id"], q) for q in gewaehlt])
@@ -1183,9 +1206,9 @@ def benutzer():
 <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="gaeste" value="1" style="width:auto"> darf Gastzugänge vergeben</label>
 <p><button>Anlegen</button></p></form>
 {zeilen}
-<script>{{document.querySelectorAll('[data-preset]').forEach(function(b){{b.onclick=function(){{var p=b.dataset.preset;
-b.closest('form').querySelectorAll('input[name=quelle]').forEach(function(c){{if(c.value==='gaeste')return;
-c.checked=p==='alle'||(p==='normal'&&c.dataset.adm==='0');}});}};}});}}</script>"""
+<script>{{document.addEventListener('change',function(e){{var c=e.target;if(c.tagName!=='INPUT'||c.type!=='checkbox')return;var f=c.form;if(!f||!f.querySelector('input[name=keine]'))return;
+if(c.name==='keine'){{if(c.checked)f.querySelectorAll('input[name=quelle]').forEach(function(x){{x.checked=false}});else if(!f.querySelector('input[name=quelle]:checked'))c.checked=true;}}
+else if(c.name==='quelle'){{var k=f.querySelector('input[name=keine]');if(c.checked)k.checked=false;else if(!f.querySelector('input[name=quelle]:checked'))k.checked=true;}}}});}}</script>"""
     return seite("Benutzer", inhalt)
 
 @app.route("/einstellungen", methods=["GET", "POST"])
