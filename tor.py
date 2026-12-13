@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from flask import Flask, request, session, redirect, g, jsonify, abort, render_template_string, Response
 from werkzeug.security import generate_password_hash, check_password_hash
 
-VERSION = "2026.12.13-23"
+VERSION = "2026.12.13-24"
 UPDATE_STANDARD = "https://raw.githubusercontent.com/Fendt211/torsteuerung/main/tor.py"
 HIER = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HIER, "tor.db")
@@ -937,15 +937,15 @@ LOGIN = """<div style="text-align:center;margin-top:8vh"><img src="/icon.png" al
 <h1 style="text-align:center">{{ titel }}</h1>
 <form method="post" class="box">
 {% if fehler %}<p class="fehler">{{ fehler }}</p>{% endif %}
-{% if neu %}<p class="muted">Ersten Admin anlegen (Passwort mindestens 10 Zeichen).</p>{% endif %}
+{% if neu %}<p class="muted">Ersten Admin anlegen (Passwort mindestens 8 Zeichen).</p>{% endif %}
 <label>Name</label><input name="name" value="{{ name }}" autocomplete="username" autocapitalize="off" required>
 <label>Passwort</label><input name="pw" type="password" autocomplete="{{ 'new-password' if neu else 'current-password' }}" required>
 {% if neu %}<label>Passwort wiederholen</label><input name="pw2" type="password" autocomplete="new-password" required>{% endif %}
 <p><button style="width:100%">{{ 'Admin anlegen' if neu else 'Anmelden' }}</button></p></form>"""
 
 def pw_pruefen(pw, pw2):
-    if len(pw) < 10:
-        return "Das Passwort muss mindestens 10 Zeichen haben."
+    if len(pw) < 8:
+        return "Das Passwort muss mindestens 8 Zeichen haben."
     if pw != pw2:
         return "Die Passwörter sind nicht gleich."
     return None
@@ -1081,7 +1081,7 @@ def konto():
     inhalt = f"""<p><a class="back" href="/">‹ Zurück</a></p><h1>Mein Konto ({esc(u['name'])})</h1>{meldung}
 <form method="post" class="box"><b>Passwort ändern</b><input type="hidden" name="art" value="pw">
 <label>Altes Passwort</label><input type="password" name="alt" autocomplete="current-password" required>
-<label>Neues Passwort (mind. 10 Zeichen)</label><input type="password" name="pw" autocomplete="new-password" required>
+<label>Neues Passwort (mind. 8 Zeichen)</label><input type="password" name="pw" autocomplete="new-password" required>
 <label>Noch einmal</label><input type="password" name="pw2" autocomplete="new-password" required>
 <p><button>Ändern</button></p></form>
 <div class="box"><b>Schlüssel für Kurzbefehle</b>
@@ -1227,13 +1227,13 @@ def benutzer():
 </div>
 {push_box_admin(u, nutzer)}
 <form method="post" class="zeile" style="margin-top:8px"><input type="hidden" name="art" value="pw"><input type="hidden" name="uid" value="{u['id']}">
-<input type="password" name="pw" placeholder="Neues Passwort (mind. 10)" autocomplete="new-password" style="flex:1;min-width:160px"><button class="grau">Setzen</button></form>
+<input type="password" name="pw" placeholder="Neues Passwort (mind. 8)" autocomplete="new-password" style="flex:1;min-width:160px"><button class="grau">Setzen</button></form>
 {'' if ich else f'<form method="post" style="margin-top:8px" data-frage="{esc(u["name"])} löschen?" onsubmit="return confirm(this.dataset.frage)"><input type="hidden" name="art" value="loeschen"><input type="hidden" name="uid" value="{u["id"]}"><button class="rot">Benutzer löschen</button></form>'}
 </div>"""
     inhalt = f"""<p><a class="back" href="/">‹ Zurück</a></p><h1>Benutzer</h1>{meldung}
 <form method="post" class="box"><b>Neuer Benutzer</b><input type="hidden" name="art" value="neu">
 <label>Name</label><input name="name" autocapitalize="off" required>
-<label>Passwort (mind. 10 Zeichen)</label><input name="pw" type="password" autocomplete="new-password" required>
+<label>Passwort (mind. 8 Zeichen)</label><input name="pw" type="password" autocomplete="new-password" required>
 <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="ablaeufe" value="1" style="width:auto"> PKW und Tor-1-Automatik erlaubt</label>
 <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="gaeste" value="1" style="width:auto"> darf Gastzugänge vergeben</label>
 <p><button>Anlegen</button></p></form>
@@ -2080,8 +2080,8 @@ if __name__ == "__main__":
         c = sqlite3.connect(DB)
         if not c.execute("SELECT 1 FROM benutzer WHERE name=?", (name,)).fetchone():
             sys.exit(f"Benutzer „{name}“ gibt es nicht.")
-        pw = getpass.getpass("Neues Passwort (mind. 10 Zeichen): ")
-        if len(pw) < 10 or pw != getpass.getpass("Noch einmal: "):
+        pw = getpass.getpass("Neues Passwort (mind. 8 Zeichen): ")
+        if len(pw) < 8 or pw != getpass.getpass("Noch einmal: "):
             sys.exit("Zu kurz oder nicht gleich – nichts geändert.")
         c.execute("UPDATE benutzer SET pw_hash=?, sitzung=COALESCE(sitzung,0)+1 WHERE name=?", (pw_hash(pw), name))
         c.execute("DELETE FROM login_fehler")
