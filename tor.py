@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from flask import Flask, request, session, redirect, g, jsonify, abort, render_template_string, Response
 from werkzeug.security import generate_password_hash, check_password_hash
 
-VERSION = "2026.12.13-21"
+VERSION = "2026.12.13-23"
 UPDATE_STANDARD = "https://raw.githubusercontent.com/Fendt211/torsteuerung/main/tor.py"
 HIER = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HIER, "tor.db")
@@ -669,6 +669,11 @@ def tor_fahren():
     return jsonify(ok=True)
 
 # ---------- Push-Meldungen (Pushover) ----------
+def po_sauber(s):
+    """Eingefügten Pushover-Token/Key säubern: Leerzeichen, Zeilenumbrüche, Anführungszeichen und unsichtbare Zeichen raus."""
+    return re.sub(r"[\s\u200b-\u200f\u2060\ufeff\"'`„“”]", "", s or "")
+
+
 def push_senden(token, key, titel, text, url=""):
     """Eine Nachricht an einen Pushover-User-Key. Gibt (ok, Meldung) zurück."""
     import json, urllib.request, urllib.parse
@@ -1060,10 +1065,10 @@ def konto():
             db().commit()
             meldung = "<p class='ok'>Schlüssel gelöscht – Kurzbefehle gehen nicht mehr.</p>"
         elif art == "push" and push_darf(g.user) and request.form.get("aktion") == "test":
-            g.push_eingabe = (g.user["id"], request.form.get("po_key", "").strip())
-            meldung = push_test_meldung(request.form.get("po_key", ""), g.user["po_key"])
+            g.push_eingabe = (g.user["id"], po_sauber(request.form.get("po_key", "")))
+            meldung = push_test_meldung(po_sauber(request.form.get("po_key", "")), g.user["po_key"])
         elif art == "push" and push_darf(g.user):
-            key = request.form.get("po_key", "").strip()
+            key = po_sauber(request.form.get("po_key", ""))
             if key and not re.fullmatch(r"[A-Za-z0-9]{20,40}", key):
                 g.push_eingabe = (g.user["id"], key)
                 meldung = "<p class='fehler'>Der Pushover-User-Key besteht aus Buchstaben und Zahlen (30 Zeichen) – bitte genau so aus der Pushover-App kopieren.</p>"
@@ -1095,7 +1100,7 @@ def push_eingabe_wert(uid, gespeichert):
 
 def push_test_meldung(key, gespeichert_key=""):
     """Testnachricht an einen User Key schicken (auch wenn er noch nicht gespeichert ist). Gibt die Meldung (HTML) zurück."""
-    token, key = meta_get("po_token").strip(), (key or "").strip()
+    token, key = meta_get("po_token").strip(), po_sauber(key)
     if not token:
         return "<p class='fehler'>Pushover ist noch nicht eingerichtet – der Admin trägt unter Einstellungen den App-Token ein.</p>"
     if not key:
@@ -1138,7 +1143,6 @@ def push_box_admin(u, alle):
     return f"""<form method="post" style="margin-top:8px;border-top:1px solid #333;padding-top:8px"><input type="hidden" name="art" value="push_user"><input type="hidden" name="uid" value="{u['id']}">
 <b>Push-Meldungen aufs Handy von {esc(u['name'])}</b>
 <p class="muted" style="margin:4px 0 6px">{esc(u['name'])} bekommt eine Nachricht, wenn das Tor bedient wird von (mehrere möglich):</p>
-<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="keine" value="1" style="width:auto" {"" if beob else "checked"}> keine Meldungen</label>
 {haken('gaeste', 'Gästen')}{haken('normal', 'allen normalen Benutzern')}{haken('admins', 'allen Admins')}
 {'<p class="muted" style="margin:8px 0 4px">oder nur von bestimmten Benutzern:</p>' + einzeln if einzeln else ''}
 <label>Pushover User Key von {esc(u['name'])} <span class="muted">(kann er auch selbst unter „Mein Konto“ eintragen)</span></label>
@@ -1189,7 +1193,7 @@ def benutzer():
             meldung = "<p class='ok'>Schlüssel gelöscht.</p>"
         elif art == "push_user":
             ziel = db().execute("SELECT * FROM benutzer WHERE id=?", (uid,)).fetchone()
-            key = f.get("po_key", "").strip()
+            key = po_sauber(f.get("po_key", ""))
             if not ziel:
                 pass
             elif f.get("aktion") == "test":
@@ -1200,7 +1204,7 @@ def benutzer():
                 meldung = "<p class='fehler'>Der Pushover-User-Key besteht aus Buchstaben und Zahlen (30 Zeichen).</p>"
             else:
                 gueltig = {"gaeste", "normal", "admins"} | {f"u:{r[0]}" for r in db().execute("SELECT id FROM benutzer WHERE id!=?", (ziel["id"],))}
-                gewaehlt = [] if f.get("keine") else [q for q in dict.fromkeys(f.getlist("quelle")) if q in gueltig]
+                gewaehlt = [q for q in dict.fromkeys(f.getlist("quelle")) if q in gueltig]
                 db().execute("UPDATE benutzer SET po_key=? WHERE id=?", (key or None, ziel["id"]))
                 db().execute("DELETE FROM melden WHERE empf=?", (ziel["id"],))
                 db().executemany("INSERT INTO melden(empf,quelle) VALUES(?,?)", [(ziel["id"], q) for q in gewaehlt])
@@ -1234,9 +1238,7 @@ def benutzer():
 <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="gaeste" value="1" style="width:auto"> darf Gastzugänge vergeben</label>
 <p><button>Anlegen</button></p></form>
 {zeilen}
-<script>{{document.addEventListener('change',function(e){{var c=e.target;if(c.tagName!=='INPUT'||c.type!=='checkbox')return;var f=c.form;if(!f||!f.querySelector('input[name=keine]'))return;
-if(c.name==='keine'){{if(c.checked)f.querySelectorAll('input[name=quelle]').forEach(function(x){{x.checked=false}});else if(!f.querySelector('input[name=quelle]:checked'))c.checked=true;}}
-else if(c.name==='quelle'){{var k=f.querySelector('input[name=keine]');if(c.checked)k.checked=false;else if(!f.querySelector('input[name=quelle]:checked'))k.checked=true;}}}});}}</script>"""
+"""
     return seite("Benutzer", inhalt)
 
 @app.route("/einstellungen", methods=["GET", "POST"])
@@ -1265,11 +1267,11 @@ def einstellungen():
             except ValueError:
                 meldung = "<p class='fehler'>Bitte gültige Werte eingeben (PKW 3–60 s, Automatik 1–30 min, Tastendruck 100–2000 ms, Pause 0–2000 ms, Adresse mit https://).</p>"
         elif art == "push":
-            tok, gespeichert = f.get("po_token", "").strip(), meta_get("po_token").strip()
+            tok, gespeichert = po_sauber(f.get("po_token", "")), meta_get("po_token").strip()
             g.push_token = tok if (f.get("aktion") == "test" or (tok and not re.fullmatch(r"[A-Za-z0-9]{20,40}", tok))) else ""
             key = (db().execute("SELECT po_key FROM benutzer WHERE id=?", (g.user["id"],)).fetchone()[0] or "").strip()
             if tok and not re.fullmatch(r"[A-Za-z0-9]{20,40}", tok):
-                meldung = "<p class='fehler'>Der App-Token besteht aus Buchstaben und Zahlen (30 Zeichen) – bitte genau so von pushover.net kopieren.</p>"
+                meldung = f"<p class='fehler'>Das ist kein gültiger App-Token (angekommen: {len(tok)} Zeichen, erwartet: 30 Buchstaben und Zahlen). Bitte nur den „API Token/Key“ von pushover.net kopieren.</p>"
             elif f.get("aktion") == "test":
                 if not (tok or gespeichert):
                     meldung = "<p class='fehler'>Zuerst den App-Token eintragen.</p>"
