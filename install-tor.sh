@@ -114,7 +114,16 @@ server {
 EOF
 sudo rm -f /etc/nginx/sites-enabled/default
 sudo ln -sf /etc/nginx/sites-available/tor /etc/nginx/sites-enabled/tor
-sudo nginx -t >/dev/null && sudo systemctl enable --now nginx >/dev/null && sudo systemctl reload nginx
+# lange MyFRITZ-Namen brauchen mehr Platz, sonst startet nginx nicht
+sudo sed -i 's/^\(\s*\)#\s*server_names_hash_bucket_size\s\+64;/\1server_names_hash_bucket_size 64;/' /etc/nginx/nginx.conf
+if ! sudo grep -rqsE '^\s*server_names_hash_bucket_size' /etc/nginx/nginx.conf /etc/nginx/conf.d/; then
+  echo "server_names_hash_bucket_size 128;" | sudo tee /etc/nginx/conf.d/tor-namen.conf >/dev/null
+fi
+if sudo nginx -t 2>/tmp/nginx-test.txt; then
+  sudo systemctl enable --now nginx >/dev/null && sudo systemctl reload nginx
+else
+  echo "FEHLER: nginx-Einstellung fehlerhaft:"; cat /tmp/nginx-test.txt
+fi
 
 sudo systemctl daemon-reload
 sudo systemctl enable --now tor.service >/dev/null
