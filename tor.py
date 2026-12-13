@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from flask import Flask, request, session, redirect, g, jsonify, abort, render_template_string, Response
 from werkzeug.security import generate_password_hash, check_password_hash
 
-VERSION = "2026.12.13-3"
+VERSION = "2026.12.13-5"
 UPDATE_STANDARD = "https://raw.githubusercontent.com/Fendt211/torsteuerung/main/tor.py"
 HIER = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HIER, "tor.db")
@@ -368,7 +368,41 @@ button,.btn{display:inline-block;font:600 16px system-ui,sans-serif;padding:12px
 .muted{color:#93a0a5;font-size:14px}.fehler{color:#ff8a80}.ok{color:#7fd49a}
 table{width:100%;border-collapse:collapse;font-size:14px}td,th{padding:6px 4px;border-bottom:1px solid #2f383c;text-align:left;vertical-align:top}
 code{background:#121718;padding:2px 6px;border-radius:6px;word-break:break-all}
-</style></head><body><div class="seite">{{ inhalt|safe }}</div></body></html>"""
+</style></head><body><div class="seite">{{ inhalt|safe }}</div>
+<script>
+/* Wie in der Maschinen-App: Formulare im Hintergrund abschicken und nur den Inhalt austauschen –
+   die Seite bleibt an ihrer Stelle, nichts springt. Geht etwas schief, wird ganz normal abgeschickt. */
+(function(){
+  if (!window.fetch || !window.DOMParser || window.__ohneNeuladen) return;
+  window.__ohneNeuladen = true;
+  document.addEventListener('submit', function(e){
+    var f = e.target, sub = e.submitter;
+    if (e.defaultPrevented || f.dataset.normal !== undefined || (f.method || '').toLowerCase() !== 'post') return;
+    var ziel = new URL(f.getAttribute('action') || location.href, location.href);
+    if (ziel.origin !== location.origin || ziel.pathname === '/login' || ziel.pathname === '/einrichten') return;
+    e.preventDefault();
+    var daten = new FormData(f);
+    if (sub && sub.name) daten.append(sub.name, sub.value);
+    var knoepfe = f.querySelectorAll('button'); knoepfe.forEach(function(b){ b.disabled = true; });
+    var normal = function(){ knoepfe.forEach(function(b){ b.disabled = false; }); f.dataset.normal = ''; HTMLFormElement.prototype.submit.call(f); };
+    fetch(ziel.href, {method: 'POST', body: daten, credentials: 'same-origin'}).then(function(r){
+      var url = new URL(r.url || ziel.href);
+      if (url.pathname !== location.pathname) { location.assign(r.url); return; }
+      if ((r.headers.get('Content-Type') || '').indexOf('text/html') < 0) throw 0;
+      return r.text().then(function(html){
+        var neu = new DOMParser().parseFromString(html, 'text/html'), alt = document.querySelector('.seite'), inhalt = neu.querySelector('.seite');
+        if (!alt || !inhalt) throw 0;
+        var y = window.scrollY;
+        alt.innerHTML = inhalt.innerHTML;
+        alt.querySelectorAll('script').forEach(function(a){ var b = document.createElement('script'); b.textContent = a.textContent; a.replaceWith(b); });
+        window.scrollTo(0, y);
+        var m = alt.querySelector('.ok, .fehler');
+        if (m) { var rr = m.getBoundingClientRect(); if (rr.top < 0 || rr.bottom > innerHeight) m.scrollIntoView({block: 'center'}); }
+      });
+    }).catch(normal);
+  });
+})();
+</script></body></html>"""
 
 FERNBEDIENUNG = """
 <style>
@@ -917,8 +951,7 @@ def verwaltung():
 <label>Schriftzug unten am Handsender</label><input name="schild" value="{esc(meta_get('schild', 'TOR'))}" maxlength="16">
 <label>Adresse von unterwegs (für die Kurzbefehl-Anleitung)</label><input name="adresse" placeholder="https://torsteuerung.xxxx.myfritz.net" value="{esc(meta_get('adresse'))}">
 <p><button>Speichern</button></p></form>
-<div class="box"><b>Updates</b><p class="muted">Installiert: Version {VERSION}{(' · <span class="ok">neu verfügbar: ' + esc(meta_get('update_neu')) + '</span>') if meta_get('update_neu') else ''}</p>
-<form method="post" action="/update"><button class="grau">Nach Update suchen</button></form></div>
+{update_kasten()}
 <p><a class="btn grau" href="/protokoll">Protokoll ansehen</a></p>
 <p class="muted">Version {VERSION}{' · Simulationsmodus (keine Relais)' if steuerung().relais.sim else ''}</p>
 {f'<p class="fehler">Relais-Fehler: {esc(steuerung().relais.fehler)}</p>' if steuerung().relais.fehler else ''}"""
@@ -958,21 +991,23 @@ def neu_starten():
 
 @app.route("/update", methods=["POST"])
 def update():
+    """Prüfen und Einspielen – das Ergebnis erscheint direkt im Kasten „Updates“ in der Verwaltung."""
     if not g.user["admin"]:
         abort(403)
     art = request.form.get("art")
+    zurueck = redirect("/verwaltung#updates")
     try:
         neu, text = update_holen()
     except Exception as e:
-        return seite("Update", f"<p><a href='/verwaltung'>‹ Zurück</a></p><h1>Update</h1><p class='fehler'>Konnte nicht prüfen: {esc(e)}</p>")
+        session["upd"] = ("fehler", f"Konnte nicht prüfen: {e}")
+        return zurueck
     if version_tupel(neu) <= version_tupel(VERSION):
         meta_set("update_neu", "")
-        return seite("Update", f"<p><a href='/verwaltung'>‹ Zurück</a></p><h1>Update</h1><p class='ok'>Alles aktuell (Version {esc(VERSION)}).</p>")
+        session["upd"] = ("ok", f"Alles aktuell (Version {VERSION}).")
+        return zurueck
     if art != "einspielen":
         meta_set("update_neu", neu)
-        return seite("Update", f"""<p><a href='/verwaltung'>‹ Zurück</a></p><h1>Update</h1>
-<p>Neue Version <b>{esc(neu)}</b> verfügbar (installiert: {esc(VERSION)}).</p>
-<form method="post"><input type="hidden" name="art" value="einspielen"><button>Jetzt aktualisieren</button></form>""")
+        return zurueck
     pfad = os.path.join(HIER, "tor.py")
     try:
         if os.path.exists(pfad):
@@ -983,12 +1018,27 @@ def update():
             fh.write(text)
         os.replace(tmp, pfad)
     except Exception as e:
-        return seite("Update", f"<p class='fehler'>Update fehlgeschlagen: {esc(e)}</p>")
+        session["upd"] = ("fehler", f"Update fehlgeschlagen: {e}")
+        return zurueck
     meta_set("update_neu", "")
     protokoll(g.user["name"], f"Update auf Version {neu}")
+    session["upd"] = ("laeuft", f"Version {neu} wird gestartet …")
     neu_starten()
-    return seite("Update", f"""<h1>Update läuft</h1><p>Version {esc(neu)} wird gestartet …</p>
-<script>setTimeout(()=>location.href='/verwaltung',8000)</script>""")
+    return zurueck
+
+def update_kasten():
+    art, text = session.pop("upd", (None, None)) or (None, None)
+    neu = meta_get("update_neu")
+    zeile = ""
+    if art == "laeuft":
+        zeile = f"<p class='ok'>{esc(text)}</p><script>setTimeout(()=>location.reload(),9000)</script>"
+    elif art:
+        zeile = f"<p class='{'ok' if art == 'ok' else 'fehler'}'>{esc(text)}</p>"
+    if neu and art != "laeuft":
+        zeile += f"""<p class="ok">Neue Version <b>{esc(neu)}</b> verfügbar.</p>
+<form method="post" action="/update" style="margin-bottom:8px"><input type="hidden" name="art" value="einspielen"><button>Jetzt aktualisieren</button></form>"""
+    return f"""<div class="box" id="updates"><b>Updates</b><p class="muted">Installiert: Version {VERSION}</p>{zeile}
+<form method="post" action="/update"><button class="grau">Nach Update suchen</button></form></div>"""
 
 @app.route("/protokoll")
 def protokoll_seite():
