@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from flask import Flask, request, session, redirect, g, jsonify, abort, render_template_string, Response
 from werkzeug.security import generate_password_hash, check_password_hash
 
-VERSION = "2026.12.13-24"
+VERSION = "2026.12.13-27"
 UPDATE_STANDARD = "https://raw.githubusercontent.com/Fendt211/torsteuerung/main/tor.py"
 HIER = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HIER, "tor.db")
@@ -401,6 +401,7 @@ RAHMEN = """<!doctype html><html lang="de"><head><meta charset="utf-8">
 body{margin:0;min-height:100vh;background:radial-gradient(ellipse at 50% 0%,#2b3236,#121516 70%);color:#e9edee;
  font:16px/1.45 -apple-system,system-ui,"Segoe UI",sans-serif;padding:env(safe-area-inset-top) 16px calc(24px + env(safe-area-inset-bottom))}
 a{color:#7fd49a;text-decoration:none}
+summary{cursor:pointer;padding:2px 0;-webkit-tap-highlight-color:transparent}details[open]>summary{margin-bottom:6px}
 .back{color:#a9b4b8;font-size:15px;display:inline-block;padding:4px 0}
 .seite{max-width:520px;margin:0 auto;padding-top:18px}
 h1{font-size:24px;margin:10px 0 14px}
@@ -1143,6 +1144,7 @@ def push_box_admin(u, alle):
     return f"""<form method="post" style="margin-top:8px;border-top:1px solid #333;padding-top:8px"><input type="hidden" name="art" value="push_user"><input type="hidden" name="uid" value="{u['id']}">
 <b>Push-Meldungen aufs Handy von {esc(u['name'])}</b>
 <p class="muted" style="margin:4px 0 6px">{esc(u['name'])} bekommt eine Nachricht, wenn das Tor bedient wird von (mehrere möglich):</p>
+<label style="display:flex;gap:8px;align-items:center;font-weight:600"><input type="checkbox" style="width:auto" onchange="var f=this.form,c=this.checked;f.querySelectorAll('input[name=quelle]').forEach(function(x){{x.checked=c}})"> alle auswählen</label>
 {haken('gaeste', 'Gästen')}{haken('normal', 'allen normalen Benutzern')}{haken('admins', 'allen Admins')}
 {'<p class="muted" style="margin:8px 0 4px">oder nur von bestimmten Benutzern:</p>' + einzeln if einzeln else ''}
 <label>Pushover User Key von {esc(u['name'])} <span class="muted">(kann er auch selbst unter „Mein Konto“ eintragen)</span></label>
@@ -1170,8 +1172,8 @@ def benutzer():
             if fehler:
                 meldung = f"<p class='fehler'>{esc(fehler)}</p>"
             else:
-                db().execute("INSERT INTO benutzer(name,pw_hash,ablaeufe,gaeste) VALUES(?,?,?,?)",
-                             (name, pw_hash(f["pw"]), 1 if f.get("ablaeufe") else 0, 1 if f.get("gaeste") else 0))
+                db().execute("INSERT INTO benutzer(name,pw_hash,admin,ablaeufe,gaeste) VALUES(?,?,?,?,?)",
+                             (name, pw_hash(f["pw"]), 1 if f.get("admin") else 0, 1 if f.get("ablaeufe") else 0, 1 if f.get("gaeste") else 0))
                 meldung = f"<p class='ok'>{esc(name)} angelegt.</p>"
         elif art == "ablaeufe":
             db().execute("UPDATE benutzer SET ablaeufe=1-COALESCE(ablaeufe,0) WHERE id=?", (uid,))
@@ -1218,7 +1220,7 @@ def benutzer():
     zeilen = ""
     for u in nutzer:
         ich = u["id"] == g.user["id"]
-        zeilen += f"""<div class="box"><b>{esc(u['name'])}</b> <span class="muted">{'Admin · ' if u['admin'] else ''}{'PKW/Automatik · ' if u['ablaeufe'] or u['admin'] else ''}{'Gäste · ' if u['gaeste'] or u['admin'] else ''}{'Kurzbefehl-Schlüssel …' + esc(u['schluessel_tip']) if u['schluessel_tip'] else 'kein Schlüssel'}</span>
+        zeilen += f"""<details class="box" {'open' if request.form.get('uid') == str(u['id']) else ''}><summary><b>{esc(u['name'])}</b> <span class="muted">{'Admin · ' if u['admin'] else ''}{'PKW/Automatik · ' if u['ablaeufe'] or u['admin'] else ''}{'Gäste · ' if u['gaeste'] or u['admin'] else ''}{'Kurzbefehl-Schlüssel …' + esc(u['schluessel_tip']) if u['schluessel_tip'] else 'kein Schlüssel'}</span></summary>
 <div class="zeile" style="margin-top:8px">
 <form method="post"><input type="hidden" name="art" value="ablaeufe"><input type="hidden" name="uid" value="{u['id']}"><button class="grau">{'PKW/Automatik sperren' if u['ablaeufe'] else 'PKW/Automatik freigeben'}</button></form>
 <form method="post"><input type="hidden" name="art" value="gaeste"><input type="hidden" name="uid" value="{u['id']}"><button class="grau">{'Gäste-Recht entziehen' if u['gaeste'] else 'Darf Gäste einladen'}</button></form>
@@ -1229,11 +1231,12 @@ def benutzer():
 <form method="post" class="zeile" style="margin-top:8px"><input type="hidden" name="art" value="pw"><input type="hidden" name="uid" value="{u['id']}">
 <input type="password" name="pw" placeholder="Neues Passwort (mind. 8)" autocomplete="new-password" style="flex:1;min-width:160px"><button class="grau">Setzen</button></form>
 {'' if ich else f'<form method="post" style="margin-top:8px" data-frage="{esc(u["name"])} löschen?" onsubmit="return confirm(this.dataset.frage)"><input type="hidden" name="art" value="loeschen"><input type="hidden" name="uid" value="{u["id"]}"><button class="rot">Benutzer löschen</button></form>'}
-</div>"""
+</details>"""
     inhalt = f"""<p><a class="back" href="/">‹ Zurück</a></p><h1>Benutzer</h1>{meldung}
 <form method="post" class="box"><b>Neuer Benutzer</b><input type="hidden" name="art" value="neu">
 <label>Name</label><input name="name" autocapitalize="off" required>
 <label>Passwort (mind. 8 Zeichen)</label><input name="pw" type="password" autocomplete="new-password" required>
+<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="admin" value="1" style="width:auto"> Admin (darf alles, auch Benutzer und Einstellungen verwalten)</label>
 <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="ablaeufe" value="1" style="width:auto"> PKW und Tor-1-Automatik erlaubt</label>
 <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="gaeste" value="1" style="width:auto"> darf Gastzugänge vergeben</label>
 <p><button>Anlegen</button></p></form>
