@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from flask import Flask, request, session, redirect, g, jsonify, abort, render_template_string, Response
 from werkzeug.security import generate_password_hash, check_password_hash
 
-VERSION = "2026.12.13-9"
+VERSION = "2026.12.13-10"
 UPDATE_STANDARD = "https://raw.githubusercontent.com/Fendt211/torsteuerung/main/tor.py"
 HIER = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HIER, "tor.db")
@@ -628,7 +628,12 @@ def api_fahren():
     ip = request.remote_addr or "?"
     d = request.get_json(silent=True) if request.is_json else request.form
     d = d if hasattr(d, "get") else {}
-    s = (request.headers.get("X-Tor-Schluessel") or d.get("schluessel") or "").strip()
+    # iPhone schreibt gern groß ("Tor", "Auf") oder hängt Leerzeichen an – das alles verzeihen
+    s = (request.headers.get("X-Tor-Schluessel") or d.get("schluessel") or d.get("Schluessel") or "").strip()
+    d = {str(k).strip().lower(): str(v).strip().lower() for k, v in d.items()}
+    if d.get("tor", "").startswith("tor"):
+        d["tor"] = d["tor"][3:].strip()
+    d["aktion"] = {"hoch": "auf", "runter": "zu", "stopp": "stop"}.get(d.get("aktion", ""), d.get("aktion", ""))
     if fehlversuche(ip):
         return jsonify(ok=False, fehler="Zu viele Fehlversuche. Bitte 15 Minuten warten."), 429
     u = db().execute("SELECT * FROM benutzer WHERE schluessel=?", (schluessel_hash(s),)).fetchone() if len(s) >= 20 else None
@@ -645,7 +650,7 @@ def api_fahren():
         return jsonify(ok=True, text=ablauf_starten(ablauf, u["name"] + " (Kurzbefehl)"))
     tor, aktion = tor_aus(d), d.get("aktion")
     if not tor or aktion not in TASTEN:
-        return jsonify(ok=False, fehler="tor (1 oder 2) und aktion (auf, stop, zu) angeben."), 400
+        return jsonify(ok=False, fehler="tor (1 oder 2) und aktion (auf, stop, zu) angeben. Angekommen: tor=" + repr(d.get("tor")) + ", aktion=" + repr(d.get("aktion"))), 400
     try:
         steuerung().fahren(tor, aktion)
     except Exception:
