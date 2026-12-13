@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from flask import Flask, request, session, redirect, g, jsonify, abort, render_template_string, Response
 from werkzeug.security import generate_password_hash, check_password_hash
 
-VERSION = "2026.12.13-6"
+VERSION = "2026.12.13-9"
 UPDATE_STANDARD = "https://raw.githubusercontent.com/Fendt211/torsteuerung/main/tor.py"
 HIER = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HIER, "tor.db")
@@ -93,6 +93,8 @@ def init_db():
     """)
     if "gaeste" not in [r[1] for r in c.execute("PRAGMA table_info(benutzer)")]:
         c.execute("ALTER TABLE benutzer ADD COLUMN gaeste INT DEFAULT 0")     # darf Gastzugänge vergeben
+    if "endgueltig" not in [r[1] for r in c.execute("PRAGMA table_info(gast)")]:
+        c.execute("ALTER TABLE gast ADD COLUMN endgueltig INT DEFAULT 0")     # 1 = verfällt endgültig, nicht wieder freigebbar
     c.commit()
     c.close()
     for pfad in (DB, KEY, os.path.join(HIER, ".env")):
@@ -368,7 +370,7 @@ button,.btn{display:inline-block;font:600 16px system-ui,sans-serif;padding:12px
 .muted{color:#93a0a5;font-size:14px}.fehler{color:#ff8a80}.ok{color:#7fd49a}
 table{width:100%;border-collapse:collapse;font-size:14px}td,th{padding:6px 4px;border-bottom:1px solid #2f383c;text-align:left;vertical-align:top}
 code{background:#121718;padding:2px 6px;border-radius:6px;word-break:break-all}
-</style></head><body><div class="seite">{{ inhalt|safe }}</div>
+</style></head><body><div id="ptr" style="position:fixed;left:0;right:0;top:0;text-align:center;color:#a9b4b8;font-size:14px;padding-top:calc(6px + env(safe-area-inset-top));transform:translateY(-60px);transition:transform .2s;z-index:9;pointer-events:none">↓ Zum Neuladen ziehen</div><div class="seite">{{ inhalt|safe }}</div>
 <script>
 /* Wie in der Maschinen-App: Formulare im Hintergrund abschicken und nur den Inhalt austauschen –
    die Seite bleibt an ihrer Stelle, nichts springt. Geht etwas schief, wird ganz normal abgeschickt. */
@@ -401,6 +403,46 @@ code{background:#121718;padding:2px 6px;border-radius:6px;word-break:break-all}
       });
     }).catch(normal);
   });
+})();
+/* Wie in der Maschinen-App: von oben nach unten ziehen lädt neu (Homescreen-App hat keinen Neuladen-Knopf) */
+(function(){
+  var y0 = null, d = 0, el = document.getElementById('ptr');
+  addEventListener('touchstart', function(e){ y0 = (scrollY <= 0) ? e.touches[0].clientY : null; d = 0; }, {passive:true});
+  addEventListener('touchmove', function(e){
+    if (y0 === null) return;
+    d = e.touches[0].clientY - y0;
+    if (d > 0) { el.style.transition = 'none'; el.style.transform = 'translateY(' + (Math.min(d, 90) - 60) + 'px)';
+                 el.textContent = d > 80 ? '↻ Loslassen zum Neuladen' : '↓ Zum Neuladen ziehen'; }
+  }, {passive:true});
+  addEventListener('touchend', function(){
+    el.style.transition = 'transform .2s';
+    if (y0 !== null && d > 80) { el.textContent = 'Lädt …'; el.style.transform = 'translateY(0)'; location.reload(); }
+    else el.style.transform = 'translateY(-60px)';
+    y0 = null;
+  });
+})();
+/* Vom linken Rand nach rechts wischen = eine Seite zurück */
+(function(){
+  var x0 = null, y0 = 0, dx = 0, quer = false, seite = document.querySelector('.seite');
+  seite.style.transition = 'transform .2s ease-out';
+  addEventListener('touchstart', function(e){
+    var t = e.touches[0]; x0 = (t.clientX < 40 && e.touches.length === 1) ? t.clientX : null; y0 = t.clientY; dx = 0; quer = false;
+  }, {passive:true});
+  addEventListener('touchmove', function(e){
+    if (x0 === null) return;
+    var t = e.touches[0]; dx = t.clientX - x0;
+    if (!quer && Math.abs(t.clientY - y0) > 30 && Math.abs(t.clientY - y0) > Math.abs(dx)) { x0 = null; seite.style.transform = ''; return; }
+    if (dx > 10) { quer = true; seite.style.transition = 'none'; seite.style.transform = 'translateX(' + Math.min(dx, innerWidth) * 0.6 + 'px)'; }
+  }, {passive:true});
+  addEventListener('touchend', function(){
+    if (x0 === null) return;
+    seite.style.transition = 'transform .2s ease-out';
+    var zurueck = document.querySelector('a.back');
+    if (quer && dx > 90 && zurueck) { seite.style.transform = 'translateX(' + innerWidth + 'px)'; setTimeout(function(){ location.href = zurueck.href; }, 150); }
+    else seite.style.transform = '';
+    x0 = null;
+  });
+  addEventListener('pageshow', function(){ seite.style.transform = ''; });
 })();
 </script></body></html>"""
 
@@ -437,7 +479,7 @@ FERNBEDIENUNG = """
  background:linear-gradient(#7b8286,#575d61);display:flex;align-items:center;justify-content:center;color:#2a2f32;
  font:800 calc(var(--k)*.2)/1 system-ui,sans-serif;letter-spacing:.14em;box-shadow:inset 0 2px 2px rgba(255,255,255,.35),inset 0 -3px 5px rgba(0,0,0,.35),0 0 0 2px #0b0c0d}
 .status{text-align:center;min-height:24px;margin:14px 0 4px;color:#a9b4b8;font-size:15px}
-.unten{display:flex;justify-content:space-between;margin-top:22px;font-size:14px}
+.unten{display:flex;justify-content:center;flex-wrap:wrap;gap:4px 14px;margin-top:22px;font-size:14px}
 .unten a{color:#93a0a5;text-decoration:none;padding:8px}
 </style>
 <div class="fb">
@@ -461,7 +503,7 @@ FERNBEDIENUNG = """
 </div>
 <div class="status" id="status">{{ hinweis }}</div>
 {% if gast %}<p class="muted" style="text-align:center">Gastzugang „{{ gast }}“ · gültig bis {{ bis }}</p>
-{% else %}{% if update_neu %}<p style="text-align:center"><a href="/verwaltung" style="background:#e3b341;color:#1a1a1a;padding:4px 10px;border-radius:12px;text-decoration:none;font-size:14px">⬆︎ Update verfügbar</a></p>{% endif %}<div class="unten"><a href="/konto">Mein Konto</a>{% if gaeste %}<a href="/gaeste">Gäste</a>{% endif %}{% if admin %}<a href="/verwaltung">Verwaltung</a>{% endif %}<a href="/logout">Abmelden</a></div>{% endif %}
+{% else %}{% if update_neu %}<p style="text-align:center"><a href="/einstellungen#updates" style="background:#e3b341;color:#1a1a1a;padding:4px 10px;border-radius:12px;text-decoration:none;font-size:14px">⬆︎ Update verfügbar</a></p>{% endif %}<div class="unten"><a href="/konto">Mein Konto</a>{% if gaeste %}<a href="/gaeste">Gäste</a>{% endif %}{% if admin %}<a href="/verlauf">Verlauf</a><a href="/benutzer">Benutzer</a><a href="/einstellungen">Einstellungen</a>{% endif %}<a href="/logout">Abmelden</a></div>{% endif %}
 <script>
 {
 const led = document.getElementById('led'), status = document.getElementById('status');
@@ -692,12 +734,13 @@ def gaeste():
             else:
                 token = secrets.token_urlsafe(24)
                 bis = time.time() + int(f["dauer"]) * 3600
-                db().execute("INSERT INTO gast(name,token,tore,bis,von,erstellt) VALUES(?,?,?,?,?,?)",
+                endg = 1 if f.get("endgueltig") else 0
+                db().execute("INSERT INTO gast(name,token,tore,bis,von,erstellt,endgueltig) VALUES(?,?,?,?,?,?,?)",
                              (name, schluessel_hash(token), ",".join(tore), bis, g.user["name"],
-                              datetime.datetime.now().strftime("%d.%m.%Y %H:%M")))
+                              datetime.datetime.now().strftime("%d.%m.%Y %H:%M"), endg))
                 db().commit()
-                protokoll(g.user["name"], f"Gastzugang „{name}“ für Tor {', '.join(tore)} erstellt ({DAUERN[f['dauer']]})")
-                link = (meta_get("adresse") or request.host_url.rstrip("/")) + "/g/" + token
+                protokoll(g.user["name"], f"Gastzugang „{name}“ für Tor {', '.join(tore)} erstellt ({DAUERN[f['dauer']]}{', verfällt endgültig' if endg else ''})")
+                link = app_adresse()[0] + "/g/" + token
         elif art == "widerrufen":
             gz = db().execute("SELECT * FROM gast WHERE id=?", (f.get("gid", ""),)).fetchone()
             if gz:
@@ -705,17 +748,30 @@ def gaeste():
                 db().commit()
                 protokoll(g.user["name"], f"Gastzugang „{gz['name']}“ zurückgezogen")
                 meldung = "<p class='ok'>Zurückgezogen – der Link geht ab sofort nicht mehr.</p>"
-    db().execute("DELETE FROM gast WHERE bis < ?", (time.time() - 30 * 86400,))    # alte nach 30 Tagen aufräumen
+        elif art == "freigeben":
+            # Gleicher Link, neue Frist: der Gast behält seinen Link, er gilt ab jetzt wieder so lange wie gewählt
+            gz = db().execute("SELECT * FROM gast WHERE id=?", (f.get("gid", ""),)).fetchone()
+            if gz and gz["endgueltig"]:
+                meldung = "<p class='fehler'>Dieser Zugang verfällt endgültig und kann nicht wieder freigegeben werden – bitte einen neuen Link erstellen.</p>"
+            elif gz and f.get("dauer") in DAUERN:
+                db().execute("UPDATE gast SET widerrufen=0, bis=? WHERE id=?", (time.time() + int(f["dauer"]) * 3600, gz["id"]))
+                db().commit()
+                protokoll(g.user["name"], f"Gastzugang „{gz['name']}“ wieder freigegeben ({DAUERN[f['dauer']]})")
+                meldung = f"<p class='ok'>„{esc(gz['name'])}“ ist wieder freigegeben – derselbe Link gilt jetzt {esc(DAUERN[f['dauer']])}.</p>"
+    db().execute("DELETE FROM gast WHERE bis < ?", (time.time() - 365 * 86400,))   # ein Jahr nicht benutzt: aufräumen
     db().commit()
-    liste = db().execute("SELECT * FROM gast ORDER BY id DESC LIMIT 50").fetchall()
+    liste = db().execute("SELECT * FROM gast ORDER BY id DESC LIMIT 100").fetchall()
     jetzt = time.time()
     zeilen = ""
+    kurz_wahl = "".join(f'<option value="{k}" {"selected" if k == "24" else ""}>{v}</option>' for k, v in DAUERN.items())
     for gz in liste:
         aktiv = not gz["widerrufen"] and gz["bis"] > jetzt
         stand = ("<span class='ok'>aktiv bis " + datetime.datetime.fromtimestamp(gz["bis"]).strftime("%d.%m. %H:%M") + "</span>" if aktiv
                  else "<span class='muted'>zurückgezogen</span>" if gz["widerrufen"] else "<span class='muted'>abgelaufen</span>")
-        zeilen += f"""<tr><td><b>{esc(gz['name'])}</b><br><span class="muted">Tor {esc(gz['tore'].replace(',', ', '))} · von {esc(gz['von'])} · {esc(gz['erstellt'])} · {gz['benutzt']}× benutzt</span></td>
-<td>{stand}{f'<form method="post" style="margin-top:6px"><input type="hidden" name="art" value="widerrufen"><input type="hidden" name="gid" value="{gz["id"]}"><button class="rot" style="padding:6px 10px;min-height:36px">Zurückziehen</button></form>' if aktiv else ''}</td></tr>"""
+        zeilen += f"""<tr><td><b>{esc(gz['name'])}</b> · {stand}<br><span class="muted">Tor {esc(gz['tore'].replace(',', ', '))} · von {esc(gz['von'])} · {esc(gz['erstellt'])} · {gz['benutzt']}× benutzt</span>
+{f'<form method="post" style="margin-top:6px"><input type="hidden" name="art" value="widerrufen"><input type="hidden" name="gid" value="{gz["id"]}"><button class="rot" style="padding:6px 10px;min-height:36px">Zurückziehen</button></form>' if aktiv else ''}
+{f"""<form method="post" class="zeile" style="margin-top:6px"><input type="hidden" name="art" value="freigeben"><input type="hidden" name="gid" value="{gz["id"]}">
+<select name="dauer" style="padding:6px;width:auto">{kurz_wahl}</select><button class="grau" style="padding:6px 10px;min-height:36px;white-space:nowrap">{'Verlängern' if aktiv else 'Wieder freigeben'}</button></form>""" if not gz["endgueltig"] else '<div class="muted" style="margin-top:4px">verfällt endgültig</div>'}</td></tr>"""
     tor_wahl = "".join(f'<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="tor" value="{t}" style="width:auto" {"checked" if t == 1 else ""}> Tor {t}</label>' for t in TORE)
     dauer_wahl = "".join(f'<option value="{k}" {"selected" if k == "8" else ""}>{v}</option>' for k, v in DAUERN.items())
     neu_link = ""
@@ -725,12 +781,13 @@ def gaeste():
 <button type="button" id="teilen">Teilen …</button><button type="button" class="grau" id="kopieren">Kopieren</button></div>
 <script>{{const l={json_str(link)};document.getElementById('teilen').onclick=()=>{{if(navigator.share)navigator.share({{title:'Tor',text:'Dein Link zum Tor (zeitlich begrenzt):',url:l}}).catch(()=>{{}});else location.href='https://wa.me/?text='+encodeURIComponent(l);}};
 document.getElementById('kopieren').onclick=()=>{{navigator.clipboard&&navigator.clipboard.writeText(l).then(()=>{{document.getElementById('kopieren').textContent='Kopiert';}});}};}}</script></div>"""
-    inhalt = f"""<p><a href="/">‹ Zurück</a></p><h1>Gastzugänge</h1>{meldung}{neu_link}
+    inhalt = f"""<p><a class="back" href="/">‹ Zurück</a></p><h1>Gastzugänge</h1>{meldung}{neu_link}
 <form method="post" class="box"><b>Neuer Gastzugang</b><input type="hidden" name="art" value="neu">
 <label>Für wen?</label><input name="name" placeholder="z. B. Lieferant Müller" maxlength="40" required>
 <label>Welche Tore?</label>{tor_wahl}
 <label>Wie lange gültig?</label><select name="dauer">{dauer_wahl}</select>
-<p class="muted">Der Gast bekommt einen Link und kann damit ohne Anmeldung Hoch, Stopp und Runter drücken – nur für die gewählten Tore und nur so lange wie eingestellt. Jede Benutzung steht im Protokoll.</p>
+<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="endgueltig" value="1" style="width:auto"> Nach Ablauf endgültig verfallen (nicht wieder freigebbar)</label>
+<p class="muted">Der Gast bekommt einen Link und kann damit ohne Anmeldung Hoch, Stopp und Runter drücken – nur für die gewählten Tore und nur so lange wie eingestellt. Jede Benutzung steht im Verlauf. Ist die Zeit um, kannst du den Zugang unten wieder freigeben – der Gast behält seinen Link. Ist „endgültig verfallen“ angehakt, geht das nicht.</p>
 <p><button>Link erstellen</button></p></form>
 <div class="box"><b>Bisherige Gastzugänge</b><table>{zeilen or '<tr><td class="muted">Noch keine.</td></tr>'}</table></div>"""
     return seite("Gäste", inhalt)
@@ -802,18 +859,41 @@ def logout():
     return redirect("/login")
 
 # ---------- Mein Konto: Passwort + Schlüssel für Kurzbefehle ----------
+def app_adresse():
+    """Adresse der Torsteuerung von unterwegs. Gibt (Adresse, nur_im_wlan) zurück.
+    1. die in den Einstellungen eingetragene (setzt das Installationsskript mit Zertifikat automatisch),
+    2. sonst die Adresse, über die gerade per https geöffnet wurde (eigener Name, keine IP),
+    3. sonst die WLAN-Adresse – dann geht der Link nur zu Hause."""
+    a = meta_get("adresse")
+    if a:
+        return a, False
+    host = request.host.split(":")[0]
+    if request.scheme == "https" and not re.fullmatch(r"[\d.]+|\[?[0-9a-fA-F:]+\]?", host):
+        return request.host_url.rstrip("/"), False
+    return request.host_url.rstrip("/"), True
+
+KOPIEREN_JS = """<script>{document.querySelectorAll('[data-kopie]').forEach(function(b){b.onclick=function(){
+var t=document.getElementById(b.dataset.kopie).textContent;function ok(){var x=b.textContent;b.textContent='Kopiert ✓';setTimeout(function(){b.textContent=x},1500)}
+if(navigator.clipboard)navigator.clipboard.writeText(t).then(ok);else{var r=document.createRange();r.selectNodeContents(document.getElementById(b.dataset.kopie));getSelection().removeAllRanges();getSelection().addRange(r);document.execCommand('copy');ok()}}})}</script>"""
+
 def kurzbefehl_hilfe(schluessel):
-    adresse = esc(meta_get("adresse") or request.host_url.rstrip("/"))
+    adr, nur_wlan = app_adresse()
+    adresse = esc(adr)
     s = esc(schluessel) if schluessel else "DEIN-SCHLÜSSEL"
-    return f"""<div class="box"><b>So richtest du den Kurzbefehl ein</b> (Kurzbefehle-App am iPhone):
+    hinweis = ("<p class='fehler'>Diese Adresse geht nur im eigenen WLAN. Für unterwegs trägt der Admin unter "
+               "Einstellungen die Adresse von unterwegs ein (macht die Installation mit Zertifikat automatisch).</p>" if nur_wlan else "")
+    return f"""<div class="box"><b>Dein Link für Kurzbefehle</b>
+<p><code id="kb-url">{adresse}/api/fahren</code></p>{hinweis}
+<div class="zeile"><button type="button" class="grau" data-kopie="kb-url">Link kopieren</button></div></div>
+<div class="box"><b>So richtest du den Kurzbefehl ein</b> (Kurzbefehle-App am iPhone):
 <ol class="muted" style="padding-left:20px">
 <li>Neuer Kurzbefehl → Aktion <b>„Inhalte von URL abrufen“</b>.</li>
-<li>URL: <code>{adresse}/api/fahren</code></li>
+<li>URL: den Link von oben einfügen.</li>
 <li>Pfeil aufklappen → Methode <b>POST</b>.</li>
 <li>Header hinzufügen: Schlüssel <code>X-Tor-Schluessel</code>, Wert <code>{s}</code></li>
 <li>Anfragetext <b>Formular</b>: Feld <code>tor</code> = <code>1</code> und Feld <code>aktion</code> = <code>auf</code>
  (oder <code>stop</code>, <code>zu</code>). Für die Abläufe stattdessen Feld <code>ablauf</code> = <code>pkw</code> oder <code>automatik</code>.</li>
-</ol><p class="muted">Pro Befehl einen Kurzbefehl anlegen, z. B. „Tor 1 auf“, „Tor 1 zu“. Siri: „Hey Siri, Tor 1 auf“.</p></div>"""
+</ol><p class="muted">Pro Befehl einen Kurzbefehl anlegen, z. B. „Tor 1 auf“, „Tor 1 zu“. Siri: „Hey Siri, Tor 1 auf“.</p></div>{KOPIEREN_JS}"""
 
 @app.route("/konto", methods=["GET", "POST"])
 def konto():
@@ -850,23 +930,27 @@ def konto():
             meldung = "<p class='ok'>Schlüssel gelöscht – Kurzbefehle gehen nicht mehr.</p>"
     u = db().execute("SELECT * FROM benutzer WHERE id=?", (g.user["id"],)).fetchone()
     tip = u["schluessel_tip"]
-    inhalt = f"""<p><a href="/">‹ Zurück</a></p><h1>Mein Konto ({esc(u['name'])})</h1>{meldung}
+    inhalt = f"""<p><a class="back" href="/">‹ Zurück</a></p><h1>Mein Konto ({esc(u['name'])})</h1>{meldung}
 <form method="post" class="box"><b>Passwort ändern</b><input type="hidden" name="art" value="pw">
 <label>Altes Passwort</label><input type="password" name="alt" autocomplete="current-password" required>
 <label>Neues Passwort (mind. 10 Zeichen)</label><input type="password" name="pw" autocomplete="new-password" required>
 <label>Noch einmal</label><input type="password" name="pw2" autocomplete="new-password" required>
 <p><button>Ändern</button></p></form>
 <div class="box"><b>Schlüssel für Kurzbefehle</b>
-{"<p class='ok'>Neuer Schlüssel – jetzt kopieren, er wird nur einmal angezeigt:</p><p><code id='sl'>" + esc(neuer) + "</code></p>" if neuer else
+{"<p class='ok'>Neuer Schlüssel – jetzt kopieren, er wird nur einmal angezeigt:</p><p><code id='sl'>" + esc(neuer) + "</code></p><p><button type='button' class='grau' data-kopie='sl'>Schlüssel kopieren</button></p>" if neuer else
  ("<p class='muted'>Aktiver Schlüssel endet auf …" + esc(tip) + ". Ein neuer Schlüssel macht den alten ungültig.</p>" if tip else "<p class='muted'>Noch kein Schlüssel.</p>")}
 <div class="zeile"><form method="post"><input type="hidden" name="art" value="schluessel"><button>{'Neuen Schlüssel erzeugen' if tip or neuer else 'Schlüssel erzeugen'}</button></form>
 {"<form method='post' onsubmit=\"return confirm('Schlüssel löschen? Deine Kurzbefehle gehen dann nicht mehr.')\"><input type='hidden' name='art' value='schluessel_weg'><button class='rot'>Löschen</button></form>" if tip else ""}</div></div>
 {kurzbefehl_hilfe(neuer)}"""
     return seite("Mein Konto", inhalt)
 
-# ---------- Verwaltung (nur Admin, auf dem Server geprüft) ----------
-@app.route("/verwaltung", methods=["GET", "POST"])
+# ---------- Benutzer und Einstellungen (nur Admin, auf dem Server geprüft) – wie in der Maschinen-App ----------
+@app.route("/verwaltung")
 def verwaltung():
+    return redirect("/einstellungen")
+
+@app.route("/benutzer", methods=["GET", "POST"])
+def benutzer():
     if not g.user["admin"]:
         abort(403)
     meldung = ""
@@ -904,23 +988,8 @@ def verwaltung():
             meldung = "<p class='ok'>Schlüssel gelöscht.</p>"
         elif art == "loeschen" and uid != str(g.user["id"]):
             db().execute("DELETE FROM benutzer WHERE id=?", (uid,))
-        elif art == "einstellungen":
-            try:
-                pkw, auto = int(f.get("pkw_s", "15")), int(f.get("auto_min", "3"))
-                if not (3 <= pkw <= 60 and 1 <= auto <= 30):
-                    raise ValueError
-                meta_set("pkw_s", pkw)
-                meta_set("auto_min", auto)
-                meta_set("schild", re.sub(r"[^\w ÄÖÜäöüß.-]", "", f.get("schild", "TOR"))[:16] or "TOR")
-                adr = f.get("adresse", "").strip().rstrip("/")
-                if adr and not re.fullmatch(r"https://[a-z0-9.-]+(:\d+)?", adr.lower()):
-                    raise ValueError
-                meta_set("adresse", adr)
-                meldung = "<p class='ok'>Gespeichert.</p>"
-            except ValueError:
-                meldung = "<p class='fehler'>Bitte gültige Werte eingeben (PKW 3–60 s, Automatik 1–30 min, Adresse mit https://).</p>"
         db().commit()
-        protokoll(g.user["name"], f"Verwaltung: {art}")
+        protokoll(g.user["name"], f"Benutzer: {art}")
     nutzer = db().execute("SELECT * FROM benutzer ORDER BY name").fetchall()
     zeilen = ""
     for u in nutzer:
@@ -936,26 +1005,52 @@ def verwaltung():
 <input type="password" name="pw" placeholder="Neues Passwort (mind. 10)" autocomplete="new-password" style="flex:1;min-width:160px"><button class="grau">Setzen</button></form>
 {'' if ich else f'<form method="post" style="margin-top:8px" data-frage="{esc(u["name"])} löschen?" onsubmit="return confirm(this.dataset.frage)"><input type="hidden" name="art" value="loeschen"><input type="hidden" name="uid" value="{u["id"]}"><button class="rot">Benutzer löschen</button></form>'}
 </div>"""
-    pkw, auto = zeiten()
-    inhalt = f"""<p><a href="/">‹ Zurück</a></p><h1>Verwaltung</h1>{meldung}
+    inhalt = f"""<p><a class="back" href="/">‹ Zurück</a></p><h1>Benutzer</h1>{meldung}
 <form method="post" class="box"><b>Neuer Benutzer</b><input type="hidden" name="art" value="neu">
 <label>Name</label><input name="name" autocapitalize="off" required>
 <label>Passwort (mind. 10 Zeichen)</label><input name="pw" type="password" autocomplete="new-password" required>
 <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="ablaeufe" value="1" style="width:auto"> PKW und Tor-1-Automatik erlaubt</label>
 <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="gaeste" value="1" style="width:auto"> darf Gastzugänge vergeben</label>
 <p><button>Anlegen</button></p></form>
-{zeilen}
-<form method="post" class="box"><b>Einstellungen</b><input type="hidden" name="art" value="einstellungen">
+{zeilen}"""
+    return seite("Benutzer", inhalt)
+
+@app.route("/einstellungen", methods=["GET", "POST"])
+def einstellungen():
+    if not g.user["admin"]:
+        abort(403)
+    meldung = ""
+    if request.method == "POST":
+        f, art = request.form, request.form.get("art")
+        if art == "einstellungen":
+            try:
+                pkw, auto = int(f.get("pkw_s", "15")), int(f.get("auto_min", "3"))
+                if not (3 <= pkw <= 60 and 1 <= auto <= 30):
+                    raise ValueError
+                meta_set("pkw_s", pkw)
+                meta_set("auto_min", auto)
+                meta_set("schild", re.sub(r"[^\w ÄÖÜäöüß.-]", "", f.get("schild", "TOR"))[:16] or "TOR")
+                adr = f.get("adresse", "").strip().rstrip("/")
+                if adr and not re.fullmatch(r"https://[a-z0-9.-]+(:\d+)?", adr.lower()):
+                    raise ValueError
+                meta_set("adresse", adr)
+                meldung = "<p class='ok'>Gespeichert.</p>"
+            except ValueError:
+                meldung = "<p class='fehler'>Bitte gültige Werte eingeben (PKW 3–60 s, Automatik 1–30 min, Adresse mit https://).</p>"
+        db().commit()
+        protokoll(g.user["name"], "Einstellungen geändert")
+    pkw, auto = zeiten()
+    inhalt = f"""<p><a class="back" href="/">‹ Zurück</a></p><h1>Einstellungen</h1>{meldung}
+<form method="post" class="box"><b>Tor</b><input type="hidden" name="art" value="einstellungen">
 <label>PKW: Tor 1 stoppt nach … Sekunden</label><input name="pkw_s" inputmode="numeric" value="{pkw}">
 <label>Automatik: Tor 1 schließt nach … Minuten</label><input name="auto_min" inputmode="numeric" value="{auto}">
 <label>Schriftzug unten am Handsender</label><input name="schild" value="{esc(meta_get('schild', 'TOR'))}" maxlength="16">
-<label>Adresse von unterwegs (für die Kurzbefehl-Anleitung)</label><input name="adresse" placeholder="https://torsteuerung.xxxx.myfritz.net" value="{esc(meta_get('adresse'))}">
+<label>Adresse von unterwegs (für Gast-Links und den Kurzbefehl-Link in „Mein Konto“; leer = automatisch)</label><input name="adresse" placeholder="https://torsteuerung.xxxx.myfritz.net" value="{esc(meta_get('adresse'))}">
 <p><button>Speichern</button></p></form>
 {update_kasten()}
-<p><a class="btn grau" href="/protokoll">Protokoll ansehen</a></p>
 <p class="muted">Version {VERSION}{' · Simulationsmodus (keine Relais)' if steuerung().relais.sim else ''}</p>
 {f'<p class="fehler">Relais-Fehler: {esc(steuerung().relais.fehler)}</p>' if steuerung().relais.fehler else ''}"""
-    return seite("Verwaltung", inhalt)
+    return seite("Einstellungen", inhalt)
 
 # ---------- Updates von GitHub ----------
 def version_tupel(v):
@@ -991,11 +1086,11 @@ def neu_starten():
 
 @app.route("/update", methods=["POST"])
 def update():
-    """Prüfen und Einspielen – das Ergebnis erscheint direkt im Kasten „Updates“ in der Verwaltung."""
+    """Prüfen und Einspielen – das Ergebnis erscheint direkt im Kasten „Updates“ in den Einstellungen."""
     if not g.user["admin"]:
         abort(403)
     art = request.form.get("art")
-    zurueck = redirect("/verwaltung#updates")
+    zurueck = redirect("/einstellungen#updates")
     try:
         neu, text = update_holen()
     except Exception as e:
@@ -1040,14 +1135,34 @@ def update_kasten():
     return f"""<div class="box" id="updates"><b>Updates</b><p class="muted">Installiert: Version {VERSION}</p>{zeile}
 <form method="post" action="/update"><button class="grau">Nach Update suchen</button></form></div>"""
 
+@app.route("/verlauf")
 @app.route("/protokoll")
 def protokoll_seite():
+    """Wer hat wann welches Tor bedient – nach Tagen sortiert, wahlweise nur Torbewegungen oder alles."""
     if not g.user["admin"]:
         abort(403)
-    rows = db().execute("SELECT * FROM protokoll ORDER BY id DESC LIMIT 300").fetchall()
-    zeilen = "".join(f"<tr><td>{esc(r['zeit'])}</td><td>{esc(r['wer'])}</td><td>{esc(r['was'])}{'' if r['ok'] else ' <span class=fehler>(Fehler)</span>'}</td></tr>" for r in rows)
-    return seite("Protokoll", f"""<p><a href="/verwaltung">‹ Zurück</a></p><h1>Protokoll</h1>
-<div class="box"><table><tr><th>Wann</th><th>Wer</th><th>Was</th></tr>{zeilen or '<tr><td colspan=3 class=muted>Noch nichts.</td></tr>'}</table></div>""")
+    alles = request.args.get("alles") == "1"
+    rows = db().execute("SELECT * FROM protokoll ORDER BY id DESC LIMIT 1000").fetchall()
+    if not alles:
+        rows = [r for r in rows if r["was"].startswith(("Tor ", "Ablauf"))]
+    teile, tag = [], None
+    for r in rows[:400]:
+        d, _, uhr = (r["zeit"] or "").partition(" ")
+        if d != tag:
+            if tag is not None:
+                teile.append("</table></div>")
+            tag = d
+            teile.append(f'<div class="box"><b>{esc(d)}</b><table>')
+        teile.append(f"<tr><td style='white-space:nowrap;width:1%'>{esc(uhr[:5])}</td><td><b>{esc(r['wer'])}</b><br>"
+                     f"{esc(r['was'])}{'' if r['ok'] else ' <span class=fehler>(Fehler)</span>'}</td></tr>")
+    if tag is not None:
+        teile.append("</table></div>")
+    knopf = lambda an, text: (f'<a class="btn" href="/verlauf{"?alles=1" if an else ""}" style="padding:8px 14px;min-height:36px">{text}</a>' if an == alles
+                              else f'<a class="btn grau" href="/verlauf{"?alles=1" if an else ""}" style="padding:8px 14px;min-height:36px">{text}</a>')
+    return seite("Verlauf", f"""<p><a class="back" href="/">‹ Zurück</a></p><h1>Verlauf</h1>
+<div class="zeile">{knopf(False, "Torbewegungen")}{knopf(True, "Alles")}</div>
+<p class="muted">Wer wann welches Tor bedient hat – auch Gäste (mit Gastname) und Kurzbefehle.</p>
+{"".join(teile) or '<div class="box muted">Noch nichts.</div>'}""")
 
 # ---------- Symbol & Web-App ----------
 ICON = base64.b64decode(
