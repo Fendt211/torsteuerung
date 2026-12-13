@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from flask import Flask, request, session, redirect, g, jsonify, abort, render_template_string, Response
 from werkzeug.security import generate_password_hash, check_password_hash
 
-VERSION = "2026.12.13-10"
+VERSION = "2026.12.13-12"
 UPDATE_STANDARD = "https://raw.githubusercontent.com/Fendt211/torsteuerung/main/tor.py"
 HIER = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HIER, "tor.db")
@@ -25,8 +25,8 @@ CERT, KEY = os.path.join(HIER, "cert.pem"), os.path.join(HIER, "key.pem")
 # ---------- Verdrahtung ----------
 TORE = {1: 4, 2: 17}                                   # Taste am Handsender -> GPIO
 TASTEN = {"auf": 18, "stop": 27, "zu": 22}
-DRUECKEN = 1.0                                         # Sekunden je Tastendruck
-PAUSE = 0.5                                            # zwischen zwei Tasten
+DRUECKEN_MS = 400                                      # Standard: so lange wird eine Taste gedrückt (ms) – in Einstellungen änderbar
+PAUSE_MS = 200                                         # Standard: Pause zwischen zwei Tasten (ms) – in Einstellungen änderbar
 WAHL_GILT = 60                                         # so lange merkt sich der Handsender die gewählte Taste (s)
 FAKTOR = float(os.environ.get("TOR_ZEITFAKTOR", "1"))   # nur für Tests (z. B. 0.01)
 
@@ -139,6 +139,15 @@ def zeiten():
         pkw, auto = 15, 3
     return pkw, auto
 
+def druckzeiten():
+    """(Drückzeit, Pause) in Millisekunden aus den Einstellungen."""
+    try:
+        d = min(max(int(meta_get("druecken_ms", str(DRUECKEN_MS))), 100), 2000)
+        p = min(max(int(meta_get("pause_ms", str(PAUSE_MS))), 0), 2000)
+    except ValueError:
+        d, p = DRUECKEN_MS, PAUSE_MS
+    return d, p
+
 # ---------- Relais ----------
 class Relais:
     """Schaltet die GPIOs (aktiv-low). Ohne gpiozero (z. B. am PC) läuft ein Simulationsmodus."""
@@ -163,7 +172,7 @@ class Relais:
         if not self.sim:
             self.pins[pin].on()
         try:
-            time.sleep(DRUECKEN * FAKTOR)
+            time.sleep(druckzeiten()[0] / 1000 * FAKTOR)
         finally:
             if not self.sim:
                 self.pins[pin].off()
@@ -182,7 +191,7 @@ class Steuerung:
     def _waehlen(self, tor):
         if self.gewaehlt[0] != tor or time.monotonic() - self.gewaehlt[1] > WAHL_GILT * FAKTOR:
             self.relais.druecken(TORE[tor])
-            time.sleep(PAUSE * FAKTOR)
+            time.sleep(druckzeiten()[1] / 1000 * FAKTOR)
         self.gewaehlt = (tor, time.monotonic())
 
     def ablauf_stoppen(self):
@@ -1030,10 +1039,13 @@ def einstellungen():
         if art == "einstellungen":
             try:
                 pkw, auto = int(f.get("pkw_s", "15")), int(f.get("auto_min", "3"))
-                if not (3 <= pkw <= 60 and 1 <= auto <= 30):
+                dr, pa = int(f.get("druecken_ms", DRUECKEN_MS)), int(f.get("pause_ms", PAUSE_MS))
+                if not (3 <= pkw <= 60 and 1 <= auto <= 30 and 100 <= dr <= 2000 and 0 <= pa <= 2000):
                     raise ValueError
                 meta_set("pkw_s", pkw)
                 meta_set("auto_min", auto)
+                meta_set("druecken_ms", dr)
+                meta_set("pause_ms", pa)
                 meta_set("schild", re.sub(r"[^\w ÄÖÜäöüß.-]", "", f.get("schild", "TOR"))[:16] or "TOR")
                 adr = f.get("adresse", "").strip().rstrip("/")
                 if adr and not re.fullmatch(r"https://[a-z0-9.-]+(:\d+)?", adr.lower()):
@@ -1041,14 +1053,17 @@ def einstellungen():
                 meta_set("adresse", adr)
                 meldung = "<p class='ok'>Gespeichert.</p>"
             except ValueError:
-                meldung = "<p class='fehler'>Bitte gültige Werte eingeben (PKW 3–60 s, Automatik 1–30 min, Adresse mit https://).</p>"
+                meldung = "<p class='fehler'>Bitte gültige Werte eingeben (PKW 3–60 s, Automatik 1–30 min, Tastendruck 100–2000 ms, Pause 0–2000 ms, Adresse mit https://).</p>"
         db().commit()
         protokoll(g.user["name"], "Einstellungen geändert")
     pkw, auto = zeiten()
+    dr, pa = druckzeiten()
     inhalt = f"""<p><a class="back" href="/">‹ Zurück</a></p><h1>Einstellungen</h1>{meldung}
 <form method="post" class="box"><b>Tor</b><input type="hidden" name="art" value="einstellungen">
 <label>PKW: Tor 1 stoppt nach … Sekunden</label><input name="pkw_s" inputmode="numeric" value="{pkw}">
 <label>Automatik: Tor 1 schließt nach … Minuten</label><input name="auto_min" inputmode="numeric" value="{auto}">
+<label>Tastendruck am Handsender: so lange wird eine Taste gedrückt (Millisekunden, 400 = 0,4 s)</label><input name="druecken_ms" inputmode="numeric" value="{dr}">
+<label>Pause zwischen Tor-Taste und Hoch/Stopp/Runter (Millisekunden)</label><input name="pause_ms" inputmode="numeric" value="{pa}">
 <label>Schriftzug unten am Handsender</label><input name="schild" value="{esc(meta_get('schild', 'TOR'))}" maxlength="16">
 <label>Adresse von unterwegs (für Gast-Links und den Kurzbefehl-Link in „Mein Konto“; leer = automatisch)</label><input name="adresse" placeholder="https://torsteuerung.xxxx.myfritz.net" value="{esc(meta_get('adresse'))}">
 <p><button>Speichern</button></p></form>
