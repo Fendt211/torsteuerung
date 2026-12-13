@@ -97,7 +97,6 @@ else
 fi
 sudo tee /etc/nginx/sites-available/tor >/dev/null <<EOF
 # Port 80 macht nur noch zwei Dinge: Zertifikats-Prüfung und Umleitung auf https.
-server_tokens off;
 server {
     listen 80 default_server;
     listen [::]:80 default_server;
