@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from flask import Flask, request, session, redirect, g, jsonify, abort, render_template_string, Response
 from werkzeug.security import generate_password_hash, check_password_hash
 
-VERSION = "2026.12.13-12"
+VERSION = "2026.12.13-15"
 UPDATE_STANDARD = "https://raw.githubusercontent.com/Fendt211/torsteuerung/main/tor.py"
 HIER = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HIER, "tor.db")
@@ -67,6 +67,31 @@ def pw_ok(h, pw):
 def schluessel_hash(s):
     return hashlib.sha256(s.encode()).hexdigest()
 
+def _strom(nonce, n):
+    """Schlüsselstrom aus HMAC-SHA256 (nur Standardbibliothek) – reicht, um den Gast-Token umkehrbar abzulegen."""
+    key, out, i = app.secret_key.encode(), b"", 0
+    while len(out) < n:
+        out += hmac.new(key, b"gast-link" + nonce + i.to_bytes(4, "big"), hashlib.sha256).digest()
+        i += 1
+    return out[:n]
+
+def token_sperren(token):
+    nonce, roh = secrets.token_bytes(12), token.encode()
+    ct = bytes(a ^ b for a, b in zip(roh, _strom(nonce, len(roh))))
+    mac = hmac.new(app.secret_key.encode(), b"mac" + nonce + ct, hashlib.sha256).digest()[:16]
+    return base64.urlsafe_b64encode(nonce + ct + mac).decode()
+
+def token_oeffnen(s):
+    """Gast-Token zurückholen – None, wenn nicht vorhanden oder verändert."""
+    try:
+        roh = base64.urlsafe_b64decode(s.encode())
+        nonce, ct, mac = roh[:12], roh[12:-16], roh[-16:]
+        if not hmac.compare_digest(mac, hmac.new(app.secret_key.encode(), b"mac" + nonce + ct, hashlib.sha256).digest()[:16]):
+            return None
+        return bytes(a ^ b for a, b in zip(ct, _strom(nonce, len(ct)))).decode()
+    except Exception:
+        return None
+
 # ---------- Datenbank ----------
 def db():
     if "db" not in g:
@@ -95,6 +120,11 @@ def init_db():
         c.execute("ALTER TABLE benutzer ADD COLUMN gaeste INT DEFAULT 0")     # darf Gastzugänge vergeben
     if "endgueltig" not in [r[1] for r in c.execute("PRAGMA table_info(gast)")]:
         c.execute("ALTER TABLE gast ADD COLUMN endgueltig INT DEFAULT 0")     # 1 = verfällt endgültig, nicht wieder freigebbar
+    if "po_key" not in [r[1] for r in c.execute("PRAGMA table_info(benutzer)")]:
+        c.execute("ALTER TABLE benutzer ADD COLUMN po_key TEXT")              # eigener Pushover-User-Key
+    c.execute("CREATE TABLE IF NOT EXISTS melden(empf INTEGER, quelle TEXT, PRIMARY KEY(empf, quelle))")   # wer meldet wem (quelle: 'gaeste' oder 'u:<id>')
+    if "link_krypt" not in [r[1] for r in c.execute("PRAGMA table_info(gast)")]:
+        c.execute("ALTER TABLE gast ADD COLUMN link_krypt TEXT")              # Gast-Token verschlüsselt, damit der Link erneut geteilt werden kann
     c.commit()
     c.close()
     for pfad in (DB, KEY, os.path.join(HIER, ".env")):
@@ -104,7 +134,11 @@ def init_db():
         except OSError:
             pass
 
+GEHEIM_ENV = {"po_token": "TOR_PUSHOVER_TOKEN"}          # Geheimnisse dürfen auch in der .env stehen (hat Vorrang)
+
 def meta_get(k, standard=""):
+    if k in GEHEIM_ENV and os.environ.get(GEHEIM_ENV[k]):
+        return os.environ[GEHEIM_ENV[k]]
     r = sqlite3.connect(DB).execute("SELECT v FROM meta WHERE k=?", (k,)).fetchone()
     return r[0] if r else standard
 
@@ -611,11 +645,53 @@ def tor_fahren():
         protokoll(g.user["name"], f"Tor {tor}: {NAMEN[aktion]}", False)
         return jsonify(ok=False, fehler="Steuerung antwortet nicht."), 500
     protokoll(g.user["name"], f"Tor {tor}: {NAMEN[aktion]}")
+    tor_push(f"u:{g.user['id']}", g.user["id"], g.user["name"], f"Tor {tor}: {NAMEN[aktion]}")
     return jsonify(ok=True)
 
-def ablauf_starten(name, wer):
+# ---------- Push-Meldungen (Pushover) ----------
+def push_senden(token, key, titel, text, url=""):
+    """Eine Nachricht an einen Pushover-User-Key. Gibt (ok, Meldung) zurück."""
+    import json, urllib.request, urllib.parse
+    feld = {"token": token, "user": key, "title": titel[:250], "message": text[:1000]}
+    if url:
+        feld.update(url=url, url_title="Torsteuerung öffnen")
+    try:
+        with urllib.request.urlopen("https://api.pushover.net/1/messages.json", urllib.parse.urlencode(feld).encode(), timeout=10) as r:
+            j = json.loads(r.read().decode())
+        return j.get("status") == 1, "Gesendet." if j.get("status") == 1 else ", ".join(j.get("errors", ["Fehler"]))
+    except Exception as e:
+        try:
+            return False, ", ".join(json.loads(e.read().decode()).get("errors", [str(e)]))     # Pushover sagt, was falsch ist
+        except Exception:
+            return False, f"Keine Verbindung zu Pushover ({e.__class__.__name__})."
+
+def _push_thread(token, keys, titel, text, url):
+    for k in keys:
+        ok, msg = push_senden(token, k, titel, text, url)
+        if not ok:
+            print("Pushover:", msg, file=sys.stderr)
+
+def tor_push(quelle, akteur_id, wer, text):
+    """Meldet eine Torbewegung allen Admins, die diese Quelle beobachten ('gaeste' oder 'u:<id>').
+    Empfänger werden hier gesammelt, gesendet wird im Hintergrund – das Tor wartet nie auf Pushover."""
+    try:
+        token = meta_get("po_token").strip()
+        if not token:
+            return
+        zeilen = db().execute("""SELECT DISTINCT b.po_key FROM melden m JOIN benutzer b ON b.id=m.empf
+            WHERE m.quelle=? AND trim(COALESCE(b.po_key,''))!='' AND b.id IS NOT ?""", (quelle, akteur_id)).fetchall()
+        keys = [z[0].strip() for z in zeilen]
+        if keys:
+            threading.Thread(target=_push_thread, daemon=True, args=(
+                token, keys, "Tor – " + wer, f"{text} · {datetime.datetime.now().strftime('%H:%M')}", app_adresse()[0])).start()
+    except Exception as e:
+        print("Push-Fehler:", e, file=sys.stderr)
+
+def ablauf_starten(name, wer, uid=None):
     steuerung().starte_ablauf(name, wer)
     protokoll(wer, f"Ablauf „{NAMEN[name]}“ gestartet")
+    if uid:
+        tor_push(f"u:{uid}", uid, wer, f"Ablauf „{NAMEN[name]}“ gestartet")
     pkw, auto = zeiten()
     return (f"PKW: Tor 1 öffnet, Stopp nach {pkw} s" if name == "pkw"
             else f"Automatik: Tor 1 öffnet, schließt nach {auto} min wieder")
@@ -627,7 +703,7 @@ def tor_ablauf():
         return jsonify(ok=False, fehler="Unbekannter Ablauf."), 400
     if not (g.user["ablaeufe"] or g.user["admin"]):
         return jsonify(ok=False, fehler="Dafür hast du keine Freigabe."), 403
-    return jsonify(ok=True, text=ablauf_starten(name, g.user["name"]))
+    return jsonify(ok=True, text=ablauf_starten(name, g.user["name"], g.user["id"]))
 
 # ---------- Kurzbefehle (iPhone) ----------
 @app.route("/api/fahren", methods=["POST"])
@@ -656,7 +732,7 @@ def api_fahren():
             return jsonify(ok=False, fehler="Unbekannter Ablauf."), 400
         if not (u["ablaeufe"] or u["admin"]):
             return jsonify(ok=False, fehler="Dafür hast du keine Freigabe."), 403
-        return jsonify(ok=True, text=ablauf_starten(ablauf, u["name"] + " (Kurzbefehl)"))
+        return jsonify(ok=True, text=ablauf_starten(ablauf, u["name"] + " (Kurzbefehl)", u["id"]))
     tor, aktion = tor_aus(d), d.get("aktion")
     if not tor or aktion not in TASTEN:
         return jsonify(ok=False, fehler="tor (1 oder 2) und aktion (auf, stop, zu) angeben. Angekommen: tor=" + repr(d.get("tor")) + ", aktion=" + repr(d.get("aktion"))), 400
@@ -666,6 +742,7 @@ def api_fahren():
         protokoll(u["name"] + " (Kurzbefehl)", f"Tor {tor}: {NAMEN[aktion]}", False)
         return jsonify(ok=False, fehler="Steuerung antwortet nicht."), 500
     protokoll(u["name"] + " (Kurzbefehl)", f"Tor {tor}: {NAMEN[aktion]}")
+    tor_push(f"u:{u['id']}", u["id"], u["name"] + " (Kurzbefehl)", f"Tor {tor}: {NAMEN[aktion]}")
     return jsonify(ok=True, text=f"Tor {tor}: {NAMEN[aktion]}")
 
 # ---------- Gastzugänge (z. B. für Lieferanten, höchstens 24 Stunden) ----------
@@ -721,6 +798,7 @@ def gast_tor(token, was):
             db().execute("UPDATE gast SET benutzt=benutzt+1 WHERE id=?", (gz["id"],))
             db().commit()
             protokoll(wer, f"Tor {tor}: {NAMEN[d['aktion']]}")
+            tor_push("gaeste", None, "Gast " + gz["name"], f"Tor {tor}: {NAMEN[d['aktion']]}")
             return jsonify(ok=True)
     except Exception:
         protokoll(wer, f"Tor {tor}", False)
@@ -749,9 +827,9 @@ def gaeste():
                 token = secrets.token_urlsafe(24)
                 bis = time.time() + int(f["dauer"]) * 3600
                 endg = 1 if f.get("endgueltig") else 0
-                db().execute("INSERT INTO gast(name,token,tore,bis,von,erstellt,endgueltig) VALUES(?,?,?,?,?,?,?)",
+                db().execute("INSERT INTO gast(name,token,tore,bis,von,erstellt,endgueltig,link_krypt) VALUES(?,?,?,?,?,?,?,?)",
                              (name, schluessel_hash(token), ",".join(tore), bis, g.user["name"],
-                              datetime.datetime.now().strftime("%d.%m.%Y %H:%M"), endg))
+                              datetime.datetime.now().strftime("%d.%m.%Y %H:%M"), endg, token_sperren(token)))
                 db().commit()
                 protokoll(g.user["name"], f"Gastzugang „{name}“ für Tor {', '.join(tore)} erstellt ({DAUERN[f['dauer']]}{', verfällt endgültig' if endg else ''})")
                 link = app_adresse()[0] + "/g/" + token
@@ -778,11 +856,22 @@ def gaeste():
     jetzt = time.time()
     zeilen = ""
     kurz_wahl = "".join(f'<option value="{k}" {"selected" if k == "24" else ""}>{v}</option>' for k, v in DAUERN.items())
+    basis = app_adresse()[0]
     for gz in liste:
         aktiv = not gz["widerrufen"] and gz["bis"] > jetzt
+        tok = token_oeffnen(gz["link_krypt"]) if gz["link_krypt"] else None
+        if aktiv and tok:
+            link_knoepfe = (f'<div class="zeile" style="margin-top:6px"><button type="button" class="gl-teilen" style="padding:6px 10px;min-height:36px" '
+                            f'data-link="{esc(basis + "/g/" + tok)}" data-name="{esc(gz["name"])}">Link teilen …</button>'
+                            f'<button type="button" class="grau gl-kopie" style="padding:6px 10px;min-height:36px" data-link="{esc(basis + "/g/" + tok)}">Link kopieren</button></div>')
+        elif aktiv:
+            link_knoepfe = '<div class="muted" style="margin-top:4px">Link nicht mehr abrufbar (älterer Zugang, vor dieser Funktion erstellt)</div>'
+        else:
+            link_knoepfe = ""
         stand = ("<span class='ok'>aktiv bis " + datetime.datetime.fromtimestamp(gz["bis"]).strftime("%d.%m. %H:%M") + "</span>" if aktiv
                  else "<span class='muted'>zurückgezogen</span>" if gz["widerrufen"] else "<span class='muted'>abgelaufen</span>")
         zeilen += f"""<tr><td><b>{esc(gz['name'])}</b> · {stand}<br><span class="muted">Tor {esc(gz['tore'].replace(',', ', '))} · von {esc(gz['von'])} · {esc(gz['erstellt'])} · {gz['benutzt']}× benutzt</span>
+{link_knoepfe}
 {f'<form method="post" style="margin-top:6px"><input type="hidden" name="art" value="widerrufen"><input type="hidden" name="gid" value="{gz["id"]}"><button class="rot" style="padding:6px 10px;min-height:36px">Zurückziehen</button></form>' if aktiv else ''}
 {f"""<form method="post" class="zeile" style="margin-top:6px"><input type="hidden" name="art" value="freigeben"><input type="hidden" name="gid" value="{gz["id"]}">
 <select name="dauer" style="padding:6px;width:auto">{kurz_wahl}</select><button class="grau" style="padding:6px 10px;min-height:36px;white-space:nowrap">{'Verlängern' if aktiv else 'Wieder freigeben'}</button></form>""" if not gz["endgueltig"] else '<div class="muted" style="margin-top:4px">verfällt endgültig</div>'}</td></tr>"""
@@ -790,7 +879,7 @@ def gaeste():
     dauer_wahl = "".join(f'<option value="{k}" {"selected" if k == "8" else ""}>{v}</option>' for k, v in DAUERN.items())
     neu_link = ""
     if link:
-        neu_link = f"""<div class="box"><p class="ok"><b>Link erstellt</b> – nur jetzt sichtbar, gleich verschicken:</p>
+        neu_link = f"""<div class="box"><p class="ok"><b>Link erstellt</b> – du findest ihn unten bei „Bisherige Gastzugänge“ jederzeit wieder, solange der Zugang aktiv ist:</p>
 <p><code id="gl">{esc(link)}</code></p><div class="zeile">
 <button type="button" id="teilen">Teilen …</button><button type="button" class="grau" id="kopieren">Kopieren</button></div>
 <script>{{const l={json_str(link)};document.getElementById('teilen').onclick=()=>{{if(navigator.share)navigator.share({{title:'Tor',text:'Dein Link zum Tor (zeitlich begrenzt):',url:l}}).catch(()=>{{}});else location.href='https://wa.me/?text='+encodeURIComponent(l);}};
@@ -803,7 +892,11 @@ document.getElementById('kopieren').onclick=()=>{{navigator.clipboard&&navigator
 <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="endgueltig" value="1" style="width:auto"> Nach Ablauf endgültig verfallen (nicht wieder freigebbar)</label>
 <p class="muted">Der Gast bekommt einen Link und kann damit ohne Anmeldung Hoch, Stopp und Runter drücken – nur für die gewählten Tore und nur so lange wie eingestellt. Jede Benutzung steht im Verlauf. Ist die Zeit um, kannst du den Zugang unten wieder freigeben – der Gast behält seinen Link. Ist „endgültig verfallen“ angehakt, geht das nicht.</p>
 <p><button>Link erstellen</button></p></form>
-<div class="box"><b>Bisherige Gastzugänge</b><table>{zeilen or '<tr><td class="muted">Noch keine.</td></tr>'}</table></div>"""
+<div class="box"><b>Bisherige Gastzugänge</b><table>{zeilen or '<tr><td class="muted">Noch keine.</td></tr>'}</table></div>
+<script>{{document.querySelectorAll('.gl-teilen').forEach(function(b){{b.onclick=function(){{var l=b.dataset.link;
+if(navigator.share)navigator.share({{title:'Tor',text:'Dein Link zum Tor (zeitlich begrenzt):',url:l}}).catch(function(){{}});else location.href='https://wa.me/?text='+encodeURIComponent(l);}};}});
+document.querySelectorAll('.gl-kopie').forEach(function(b){{b.onclick=function(){{var l=b.dataset.link;function ok(){{var x=b.textContent;b.textContent='Kopiert ✓';setTimeout(function(){{b.textContent=x}},1500)}}
+if(navigator.clipboard)navigator.clipboard.writeText(l).then(ok);else{{var a=document.createElement('textarea');a.value=l;document.body.appendChild(a);a.select();document.execCommand('copy');a.remove();ok()}}}};}});}}</script>"""
     return seite("Gäste", inhalt)
 
 def json_str(s):
@@ -942,6 +1035,14 @@ def konto():
             db().execute("UPDATE benutzer SET schluessel=NULL, schluessel_tip=NULL WHERE id=?", (g.user["id"],))
             db().commit()
             meldung = "<p class='ok'>Schlüssel gelöscht – Kurzbefehle gehen nicht mehr.</p>"
+        elif art == "push" and push_darf(g.user):
+            key = request.form.get("po_key", "").strip()
+            if key and not re.fullmatch(r"[A-Za-z0-9]{20,40}", key):
+                meldung = "<p class='fehler'>Der Pushover-User-Key besteht aus Buchstaben und Zahlen (30 Zeichen) – bitte genau so aus der Pushover-App kopieren.</p>"
+            else:
+                db().execute("UPDATE benutzer SET po_key=? WHERE id=?", (key or None, g.user["id"]))
+                db().commit()
+                meldung = "<p class='ok'>Gespeichert.</p>"
     u = db().execute("SELECT * FROM benutzer WHERE id=?", (g.user["id"],)).fetchone()
     tip = u["schluessel_tip"]
     inhalt = f"""<p><a class="back" href="/">‹ Zurück</a></p><h1>Mein Konto ({esc(u['name'])})</h1>{meldung}
@@ -955,8 +1056,47 @@ def konto():
  ("<p class='muted'>Aktiver Schlüssel endet auf …" + esc(tip) + ". Ein neuer Schlüssel macht den alten ungültig.</p>" if tip else "<p class='muted'>Noch kein Schlüssel.</p>")}
 <div class="zeile"><form method="post"><input type="hidden" name="art" value="schluessel"><button>{'Neuen Schlüssel erzeugen' if tip or neuer else 'Schlüssel erzeugen'}</button></form>
 {"<form method='post' onsubmit=\"return confirm('Schlüssel löschen? Deine Kurzbefehle gehen dann nicht mehr.')\"><input type='hidden' name='art' value='schluessel_weg'><button class='rot'>Löschen</button></form>" if tip else ""}</div></div>
+{push_kasten(u)}
 {kurzbefehl_hilfe(neuer)}"""
     return seite("Mein Konto", inhalt)
+
+def push_darf(u):
+    """Wer Push-Meldungen bekommen darf: Admins immer, sonst nur wer vom Admin etwas zugeteilt bekam."""
+    return bool(u["admin"]) or bool(db().execute("SELECT 1 FROM melden WHERE empf=?", (u["id"],)).fetchone())
+
+def push_quellen_text(uid):
+    namen = {f"u:{r['id']}": r["name"] for r in db().execute("SELECT id,name FROM benutzer")}
+    liste = [("Gäste" if q == "gaeste" else namen.get(q)) for (q,) in db().execute("SELECT quelle FROM melden WHERE empf=?", (uid,))]
+    return ", ".join(sorted(x for x in liste if x)) or "nichts"
+
+def push_kasten(u):
+    """Mein Konto: nur der eigene Pushover-Key. Was gemeldet wird, legt der Admin unter „Benutzer“ fest."""
+    if not push_darf(u):
+        return ""
+    kein_token = "" if meta_get("po_token").strip() else "<p class='fehler'>Pushover ist noch nicht eingerichtet (der Admin trägt unter Einstellungen den App-Token ein).</p>"
+    return f"""<form method="post" class="box"><b>Push-Meldungen aufs Handy (Pushover)</b><input type="hidden" name="art" value="push">{kein_token}
+<label>Mein Pushover User Key <span class="muted">(aus der Pushover-App)</span></label><input name="po_key" value="{esc(u['po_key'] or '')}" autocapitalize="off" autocorrect="off" spellcheck="false">
+<p class="muted">Du bekommst Meldungen, wenn das Tor bedient wird von: <b>{esc(push_quellen_text(u['id']))}</b>. {'Das stellst du unter „Benutzer“ ein.' if u['admin'] else 'Das legt der Admin für dich fest.'} Eigene Bewegungen werden dir nicht gemeldet.</p>
+<p><button>Speichern</button></p></form>"""
+
+def push_box_admin(u, alle):
+    """Benutzer-Seite (Admin): für jeden Benutzer einstellen, wessen Torbewegungen er aufs Handy gemeldet bekommt."""
+    beob = {r[0] for r in db().execute("SELECT quelle FROM melden WHERE empf=?", (u["id"],))}
+    def haken(q, text, adm=None):
+        da = f' data-adm="{adm}"' if adm is not None else ""
+        return (f'<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="quelle" value="{esc(q)}"{da} '
+                f'style="width:auto" {"checked" if q in beob else ""}> {esc(text)}</label>')
+    leute = "".join(haken(f"u:{x['id']}", x["name"] + (" (Admin)" if x["admin"] else ""), 1 if x["admin"] else 0) for x in alle if x["id"] != u["id"])
+    return f"""<form method="post" style="margin-top:8px;border-top:1px solid #333;padding-top:8px"><input type="hidden" name="art" value="push_user"><input type="hidden" name="uid" value="{u['id']}">
+<b>Push-Meldungen an {esc(u['name'])}</b> <span class="muted">– bei Torbewegung von:</span>
+{haken('gaeste', 'Gästen')}{leute or '<div class="muted">Keine anderen Benutzer.</div>'}
+<div class="zeile" style="margin:6px 0">
+<button type="button" class="grau" data-preset="alle" style="padding:6px 10px;min-height:36px">Alle</button>
+<button type="button" class="grau" data-preset="normal" style="padding:6px 10px;min-height:36px">Nur normale Benutzer</button>
+<button type="button" class="grau" data-preset="keine" style="padding:6px 10px;min-height:36px">Keine</button></div>
+<label>Pushover User Key von {esc(u['name'])} <span class="muted">(kann er auch selbst unter „Mein Konto“ eintragen)</span></label>
+<input name="po_key" value="{esc(u['po_key'] or '')}" autocapitalize="off" autocorrect="off" spellcheck="false">
+<p><button class="grau">Push speichern</button></p></form>"""
 
 # ---------- Benutzer und Einstellungen (nur Admin, auf dem Server geprüft) – wie in der Maschinen-App ----------
 @app.route("/verwaltung")
@@ -1000,8 +1140,23 @@ def benutzer():
         elif art == "schluessel_weg":
             db().execute("UPDATE benutzer SET schluessel=NULL, schluessel_tip=NULL WHERE id=?", (uid,))
             meldung = "<p class='ok'>Schlüssel gelöscht.</p>"
+        elif art == "push_user":
+            ziel = db().execute("SELECT * FROM benutzer WHERE id=?", (uid,)).fetchone()
+            key = f.get("po_key", "").strip()
+            if not ziel:
+                pass
+            elif key and not re.fullmatch(r"[A-Za-z0-9]{20,40}", key):
+                meldung = "<p class='fehler'>Der Pushover-User-Key besteht aus Buchstaben und Zahlen (30 Zeichen).</p>"
+            else:
+                gueltig = {"gaeste"} | {f"u:{r[0]}" for r in db().execute("SELECT id FROM benutzer WHERE id!=?", (ziel["id"],))}
+                gewaehlt = [q for q in dict.fromkeys(f.getlist("quelle")) if q in gueltig]
+                db().execute("UPDATE benutzer SET po_key=? WHERE id=?", (key or None, ziel["id"]))
+                db().execute("DELETE FROM melden WHERE empf=?", (ziel["id"],))
+                db().executemany("INSERT INTO melden(empf,quelle) VALUES(?,?)", [(ziel["id"], q) for q in gewaehlt])
+                meldung = f"<p class='ok'>Push-Einstellung für {esc(ziel['name'])} gespeichert.</p>"
         elif art == "loeschen" and uid != str(g.user["id"]):
             db().execute("DELETE FROM benutzer WHERE id=?", (uid,))
+            db().execute("DELETE FROM melden WHERE empf=? OR quelle=?", (uid, f"u:{uid}"))
         db().commit()
         protokoll(g.user["name"], f"Benutzer: {art}")
     nutzer = db().execute("SELECT * FROM benutzer ORDER BY name").fetchall()
@@ -1015,6 +1170,7 @@ def benutzer():
 {'' if ich else f'<form method="post"><input type="hidden" name="art" value="admin"><input type="hidden" name="uid" value="{u["id"]}"><button class="grau">{"Admin entziehen" if u["admin"] else "Zum Admin machen"}</button></form>'}
 {f'<form method="post"><input type="hidden" name="art" value="schluessel_weg"><input type="hidden" name="uid" value="{u["id"]}"><button class="grau">Schlüssel löschen</button></form>' if u['schluessel_tip'] else ''}
 </div>
+{push_box_admin(u, nutzer)}
 <form method="post" class="zeile" style="margin-top:8px"><input type="hidden" name="art" value="pw"><input type="hidden" name="uid" value="{u['id']}">
 <input type="password" name="pw" placeholder="Neues Passwort (mind. 10)" autocomplete="new-password" style="flex:1;min-width:160px"><button class="grau">Setzen</button></form>
 {'' if ich else f'<form method="post" style="margin-top:8px" data-frage="{esc(u["name"])} löschen?" onsubmit="return confirm(this.dataset.frage)"><input type="hidden" name="art" value="loeschen"><input type="hidden" name="uid" value="{u["id"]}"><button class="rot">Benutzer löschen</button></form>'}
@@ -1026,7 +1182,10 @@ def benutzer():
 <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="ablaeufe" value="1" style="width:auto"> PKW und Tor-1-Automatik erlaubt</label>
 <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="gaeste" value="1" style="width:auto"> darf Gastzugänge vergeben</label>
 <p><button>Anlegen</button></p></form>
-{zeilen}"""
+{zeilen}
+<script>{{document.querySelectorAll('[data-preset]').forEach(function(b){{b.onclick=function(){{var p=b.dataset.preset;
+b.closest('form').querySelectorAll('input[name=quelle]').forEach(function(c){{if(c.value==='gaeste')return;
+c.checked=p==='alle'||(p==='normal'&&c.dataset.adm==='0');}});}};}});}}</script>"""
     return seite("Benutzer", inhalt)
 
 @app.route("/einstellungen", methods=["GET", "POST"])
@@ -1051,11 +1210,25 @@ def einstellungen():
                 if adr and not re.fullmatch(r"https://[a-z0-9.-]+(:\d+)?", adr.lower()):
                     raise ValueError
                 meta_set("adresse", adr)
+                if f.get("po_token", "").strip():
+                    if not re.fullmatch(r"[A-Za-z0-9]{20,40}", f["po_token"].strip()):
+                        raise ValueError
+                    meta_set("po_token", f["po_token"].strip())
                 meldung = "<p class='ok'>Gespeichert.</p>"
             except ValueError:
-                meldung = "<p class='fehler'>Bitte gültige Werte eingeben (PKW 3–60 s, Automatik 1–30 min, Tastendruck 100–2000 ms, Pause 0–2000 ms, Adresse mit https://).</p>"
+                meldung = "<p class='fehler'>Bitte gültige Werte eingeben (PKW 3–60 s, Automatik 1–30 min, Tastendruck 100–2000 ms, Pause 0–2000 ms, Adresse mit https://, Pushover-Token aus Buchstaben und Zahlen).</p>"
+        elif art == "push_test":
+            key = (db().execute("SELECT po_key FROM benutzer WHERE id=?", (g.user["id"],)).fetchone()[0] or "").strip()
+            if not meta_get("po_token").strip():
+                meldung = "<p class='fehler'>Zuerst unten den Pushover-App-Token speichern.</p>"
+            elif not key:
+                meldung = "<p class='fehler'>Zuerst unter „Mein Konto“ deinen Pushover User Key eintragen.</p>"
+            else:
+                ok, msg = push_senden(meta_get("po_token").strip(), key, "Torsteuerung", "✅ Test – Pushover funktioniert.", app_adresse()[0])
+                meldung = f"<p class='{'ok' if ok else 'fehler'}'>{'Test gesendet – ist die Nachricht angekommen?' if ok else 'Pushover meldet: ' + esc(msg)}</p>"
         db().commit()
-        protokoll(g.user["name"], "Einstellungen geändert")
+        if art == "einstellungen":
+            protokoll(g.user["name"], "Einstellungen geändert")
     pkw, auto = zeiten()
     dr, pa = druckzeiten()
     inhalt = f"""<p><a class="back" href="/">‹ Zurück</a></p><h1>Einstellungen</h1>{meldung}
@@ -1066,7 +1239,9 @@ def einstellungen():
 <label>Pause zwischen Tor-Taste und Hoch/Stopp/Runter (Millisekunden)</label><input name="pause_ms" inputmode="numeric" value="{pa}">
 <label>Schriftzug unten am Handsender</label><input name="schild" value="{esc(meta_get('schild', 'TOR'))}" maxlength="16">
 <label>Adresse von unterwegs (für Gast-Links und den Kurzbefehl-Link in „Mein Konto“; leer = automatisch)</label><input name="adresse" placeholder="https://torsteuerung.xxxx.myfritz.net" value="{esc(meta_get('adresse'))}">
+<label>Pushover App-Token {'<span class="ok">(gespeichert)</span>' if meta_get("po_token").strip() else '<span class="muted">(noch nicht eingetragen)</span>'} <span class="muted">– derselbe wie in der Maschinen-App geht auch; leer lassen = unverändert</span></label><input type="password" name="po_token" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="App-Token von pushover.net">
 <p><button>Speichern</button></p></form>
+<form method="post" class="box"><input type="hidden" name="art" value="push_test"><b>Push testen</b><p class="muted">Schickt eine Testnachricht an deinen Pushover User Key (siehe „Mein Konto“). Wen du beobachtest, stellst du dort ein.</p><p><button class="grau">Test senden</button></p></form>
 {update_kasten()}
 <p class="muted">Version {VERSION}{' · Simulationsmodus (keine Relais)' if steuerung().relais.sim else ''}</p>
 {f'<p class="fehler">Relais-Fehler: {esc(steuerung().relais.fehler)}</p>' if steuerung().relais.fehler else ''}"""
