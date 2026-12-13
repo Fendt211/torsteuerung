@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from flask import Flask, request, session, redirect, g, jsonify, abort, render_template_string, Response
 from werkzeug.security import generate_password_hash, check_password_hash
 
-VERSION = "2026.12.13-27"
+VERSION = "2026.12.13-28"
 UPDATE_STANDARD = "https://raw.githubusercontent.com/Fendt211/torsteuerung/main/tor.py"
 HIER = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HIER, "tor.db")
@@ -422,6 +422,8 @@ p.fehler,div.fehler{background:#3d1a17;border:1px solid #6b2a24;color:#f5b5ad}
 button,.btn,a.back{transition:transform .08s,filter .08s,opacity .08s}
 button:active,.btn:active{transform:scale(.97);filter:brightness(1.25)}
 a.back:active{opacity:.45}
+.augewrap{position:relative;display:block}.zeile>.augewrap{flex:1;min-width:160px}.augewrap>input{padding-right:48px}
+button.auge{position:absolute;right:0;top:0;bottom:0;width:46px;min-height:0;padding:0;background:none;font-size:20px;line-height:1;border-radius:10px;filter:grayscale(.3)}
 button.wartet{opacity:.65;cursor:progress}
 table{width:100%;border-collapse:collapse;font-size:14px}td,th{padding:6px 4px;border-bottom:1px solid #2f383c;text-align:left;vertical-align:top}
 code{background:#121718;padding:2px 6px;border-radius:6px;word-break:break-all}
@@ -507,6 +509,21 @@ code{background:#121718;padding:2px 6px;border-radius:6px;word-break:break-all}
     x0 = null;
   });
   addEventListener('pageshow', function(){ seite.style.transform = ''; });
+/* Auge im Passwortfeld: Tippen zeigt oder verbirgt das Passwort */
+function augen(){
+  document.querySelectorAll('input[type=password]:not([data-auge])').forEach(function(i){
+    i.dataset.auge = '1';
+    var w = document.createElement('span'); w.className = 'augewrap';
+    i.parentNode.insertBefore(w, i); w.appendChild(i);
+    var b = document.createElement('button'); b.type = 'button'; b.className = 'auge'; b.textContent = '👁';
+    b.setAttribute('aria-label', 'Passwort anzeigen');
+    b.onclick = function(){ var z = i.type === 'password'; i.type = z ? 'text' : 'password'; b.textContent = z ? '🙈' : '👁';
+      b.setAttribute('aria-label', z ? 'Passwort verbergen' : 'Passwort anzeigen'); };
+    w.appendChild(b);
+  });
+}
+augen();
+new MutationObserver(augen).observe(document.body, {childList: true, subtree: true});
 })();
 </script></body></html>"""
 
