@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from flask import Flask, request, session, redirect, g, jsonify, abort, render_template_string, Response
 from werkzeug.security import generate_password_hash, check_password_hash
 
-VERSION = "2026.12.12-2"
+VERSION = "2026.12.13-3"
 UPDATE_STANDARD = "https://raw.githubusercontent.com/Fendt211/torsteuerung/main/tor.py"
 HIER = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HIER, "tor.db")
@@ -372,53 +372,60 @@ code{background:#121718;padding:2px 6px;border-radius:6px;word-break:break-all}
 
 FERNBEDIENUNG = """
 <style>
-.fb{--k:min(21vw,92px);margin:8px auto 0;width:calc(var(--k)*3.9);padding:calc(var(--k)*.32) calc(var(--k)*.3) calc(var(--k)*.5);
- border-radius:calc(var(--k)*1.4) calc(var(--k)*1.4) calc(var(--k)*1.2) calc(var(--k)*1.2);
- background:linear-gradient(160deg,#2a2e30,#0d0f10);box-shadow:0 20px 50px rgba(0,0,0,.6),inset 0 2px 0 rgba(255,255,255,.08),inset 0 -6px 14px rgba(0,0,0,.6)}
-.mulde{height:calc(var(--k)*.42);margin:0 auto calc(var(--k)*.22);width:46%;border-radius:0 0 40px 40px;
- background:linear-gradient(#060707,#1a1d1e);display:flex;justify-content:center;align-items:center;box-shadow:inset 0 4px 8px rgba(0,0,0,.8)}
-.led{width:calc(var(--k)*.14);height:calc(var(--k)*.14);border-radius:50%;background:radial-gradient(circle at 35% 35%,#21402b,#0c1a10);transition:background .08s,box-shadow .08s}
-.led.gruen{background:radial-gradient(circle at 35% 35%,#d7ffe0,#34d158);box-shadow:0 0 14px 4px rgba(52,209,88,.8)}
-.led.rot{background:radial-gradient(circle at 35% 35%,#ffd0cc,#ff3b30);box-shadow:0 0 14px 4px rgba(255,59,48,.85)}
-.feld{background:linear-gradient(170deg,#6b7479,#4c5458);border-radius:calc(var(--k)*.6);padding:calc(var(--k)*.32) calc(var(--k)*.22);
- box-shadow:inset 0 2px 4px rgba(255,255,255,.18),inset 0 -3px 6px rgba(0,0,0,.35)}
-.reihe{display:flex;justify-content:center;gap:calc(var(--k)*.14);margin:calc(var(--k)*.08) 0}
-.t{width:var(--k);height:var(--k);border-radius:50%;border:0;padding:0;cursor:pointer;color:#f1f1f1;
- font:600 calc(var(--k)*.42)/1 system-ui,sans-serif;background:radial-gradient(circle at 40% 30%,#3b3f41,#0b0c0d 70%);
- box-shadow:0 5px 0 #050606,0 8px 14px rgba(0,0,0,.5),inset 0 1px 0 rgba(255,255,255,.15);transition:transform .06s,box-shadow .06s}
-.t:active,.t.gedrueckt{transform:translateY(4px);box-shadow:0 1px 0 #050606,0 2px 6px rgba(0,0,0,.5),inset 0 1px 0 rgba(255,255,255,.1)}
-.t svg{width:44%;height:44%}
-.t.stop{background:radial-gradient(circle at 40% 30%,#ff6a5c,#b3170c 70%);box-shadow:0 5px 0 #6c0c06,0 8px 14px rgba(0,0,0,.5)}
-.t.stop .ring{display:block;margin:auto;width:42%;height:42%;border:calc(var(--k)*.05) solid #fff;border-radius:50%}
-.t.gewaehlt{box-shadow:0 0 0 calc(var(--k)*.06) #34d158,0 5px 0 #050606,0 0 18px rgba(52,209,88,.6)}
-.t.blitz{background:radial-gradient(circle at 40% 30%,#6f7779,#2a2d2f 70%)}
-.schild{margin:calc(var(--k)*.32) auto 0;width:58%;text-align:center;padding:calc(var(--k)*.1);border-radius:30px;
- background:linear-gradient(#9aa3a7,#6d767a);color:#24292b;font:700 calc(var(--k)*.2)/1.2 system-ui,sans-serif;letter-spacing:.08em;
- box-shadow:inset 0 2px 3px rgba(255,255,255,.4),inset 0 -2px 4px rgba(0,0,0,.3)}
+.fb{--k:min(19vw,84px);position:relative;margin:6px auto 0;width:calc(var(--k)*4.3);padding:calc(var(--k)*.34) calc(var(--k)*.26) calc(var(--k)*.3);
+ border-radius:calc(var(--k)*1.15) calc(var(--k)*1.15) calc(var(--k)*1.7) calc(var(--k)*1.7)/calc(var(--k)*1.05) calc(var(--k)*1.05) calc(var(--k)*1.4) calc(var(--k)*1.4);
+ background:radial-gradient(120% 70% at 50% 8%,#3a3d3f,#161819 55%,#0a0b0c);
+ box-shadow:0 22px 50px rgba(0,0,0,.65),inset 0 2px 1px rgba(255,255,255,.12),inset 0 -8px 16px rgba(0,0,0,.7)}
+.fb::before,.fb::after{content:"";position:absolute;top:24%;height:56%;width:calc(var(--k)*.09);border-radius:4px;
+ background:repeating-linear-gradient(#0c0d0e 0 calc(var(--k)*.33),#2b2e30 calc(var(--k)*.33) calc(var(--k)*.37),#0c0d0e calc(var(--k)*.37) calc(var(--k)*.38))}
+.fb::before{left:calc(var(--k)*.06)}.fb::after{right:calc(var(--k)*.06)}
+.kerbe{position:absolute;left:50%;top:calc(var(--k)*.17);transform:translateX(-50%);width:34%;height:calc(var(--k)*.3);
+ background:linear-gradient(#050606,#151718);clip-path:polygon(0 0,100% 0,86% 100%,14% 100%);border-radius:4px}
+.feld{position:relative;background:linear-gradient(175deg,#62686c,#4d5357 60%,#464c50);border-radius:calc(var(--k)*.95) calc(var(--k)*.95) calc(var(--k)*1.25) calc(var(--k)*1.25);
+ padding:calc(var(--k)*.42) calc(var(--k)*.24) calc(var(--k)*.38);box-shadow:inset 0 2px 3px rgba(255,255,255,.14),inset 0 -4px 8px rgba(0,0,0,.35),0 0 0 2px #0b0c0d}
+.led{width:calc(var(--k)*.13);height:calc(var(--k)*.13);margin:0 auto calc(var(--k)*.2);border-radius:50%;
+ background:radial-gradient(circle at 35% 35%,#4a1d1a,#240c0b);box-shadow:inset 0 1px 2px rgba(0,0,0,.6);transition:background .08s,box-shadow .08s}
+.led.gruen{background:radial-gradient(circle at 35% 35%,#e0ffe7,#34d158);box-shadow:0 0 12px 4px rgba(52,209,88,.75)}
+.led.rot{background:radial-gradient(circle at 35% 35%,#ffd6d2,#ff3b30);box-shadow:0 0 12px 4px rgba(255,59,48,.8)}
+.reihe{display:flex;justify-content:center;gap:calc(var(--k)*.16);margin:calc(var(--k)*.13) 0}
+.t{width:var(--k);height:var(--k);border-radius:50%;padding:0;cursor:pointer;color:#f4f4f4;display:flex;align-items:center;justify-content:center;
+ font:700 calc(var(--k)*.44)/1 system-ui,-apple-system,sans-serif;border:calc(var(--k)*.045) solid #141617;
+ background:radial-gradient(circle at 42% 30%,#4a4e51,#232628 45%,#0e1011 80%);
+ box-shadow:0 0 0 calc(var(--k)*.04) #3b4044,0 4px 0 #08090a,0 7px 12px rgba(0,0,0,.45),inset 0 2px 2px rgba(255,255,255,.16);transition:transform .06s,box-shadow .06s}
+.t:active,.t.blitz{transform:translateY(3px);box-shadow:0 0 0 calc(var(--k)*.04) #3b4044,0 1px 0 #08090a,0 2px 5px rgba(0,0,0,.45),inset 0 2px 4px rgba(0,0,0,.5)}
+.t svg{width:46%;height:46%}
+.t[data-ablauf] svg{width:60%;height:60%}
+.t.stop{border-color:#5a0f0a;background:radial-gradient(circle at 42% 30%,#ff7a6c,#e52a1f 45%,#9e140c 85%);
+ box-shadow:0 0 0 calc(var(--k)*.04) #3b4044,0 4px 0 #5e0d07,0 0 16px rgba(255,60,40,.45),inset 0 2px 3px rgba(255,255,255,.3)}
+.t.stop .ring{display:block;width:48%;height:48%;border:calc(var(--k)*.055) solid #fde9e7;border-radius:50%}
+.t.gewaehlt{box-shadow:0 0 0 calc(var(--k)*.05) #34d158,0 4px 0 #08090a,0 0 18px rgba(52,209,88,.55),inset 0 2px 2px rgba(255,255,255,.16)}
+.schild{margin:calc(var(--k)*.3) auto 0;width:62%;height:calc(var(--k)*.62);border-radius:calc(var(--k)*.4) calc(var(--k)*.4) 50% 50%/calc(var(--k)*.35) calc(var(--k)*.35) 60% 60%;
+ background:linear-gradient(#7b8286,#575d61);display:flex;align-items:center;justify-content:center;color:#2a2f32;
+ font:800 calc(var(--k)*.2)/1 system-ui,sans-serif;letter-spacing:.14em;box-shadow:inset 0 2px 2px rgba(255,255,255,.35),inset 0 -3px 5px rgba(0,0,0,.35),0 0 0 2px #0b0c0d}
 .status{text-align:center;min-height:24px;margin:14px 0 4px;color:#a9b4b8;font-size:15px}
-.extra{display:flex;gap:10px;justify-content:center;margin-top:10px;flex-wrap:wrap}
-.extra button{background:#262d30;border:1px solid #3a4549;border-radius:14px;padding:12px 18px}
 .unten{display:flex;justify-content:space-between;margin-top:22px;font-size:14px}
 .unten a{color:#93a0a5;text-decoration:none;padding:8px}
 </style>
 <div class="fb">
-  <div class="mulde"><div class="led" id="led"></div></div>
+  <div class="kerbe"></div>
   <div class="feld">
+    <div class="led" id="led"></div>
     <div class="reihe">
-      <button class="t" data-aktion="auf" aria-label="Hoch"><svg viewBox="0 0 24 24"><path d="M12 3l7 9h-4.5v9h-5v-9H5z" fill="#fff"/></svg></button>
+      <button class="t" data-aktion="auf" aria-label="Hoch"><svg viewBox="0 0 24 24"><path d="M12 3l7.5 9H15v9H9v-9H4.5z" fill="#fff"/></svg></button>
       <button class="t stop" data-aktion="stop" aria-label="Stopp"><span class="ring"></span></button>
-      <button class="t" data-aktion="zu" aria-label="Runter"><svg viewBox="0 0 24 24"><path d="M12 21l-7-9h4.5V3h5v9H19z" fill="#fff"/></svg></button>
+      <button class="t" data-aktion="zu" aria-label="Runter"><svg viewBox="0 0 24 24"><path d="M12 21l-7.5-9H9V3h6v9h4.5z" fill="#fff"/></svg></button>
     </div>
     <div class="reihe">
       {% for t in tore %}<button class="t" data-tor="{{ t }}" aria-label="Tor {{ t }}">{{ t }}</button>{% endfor %}
     </div>
+    {% if ablaeufe %}<div class="reihe">
+      <button class="t" data-ablauf="pkw" aria-label="PKW"><svg viewBox="0 0 24 24"><path fill="#fff" d="M5.2 10.2l1.5-4.1C7 5.4 7.6 5 8.4 5h7.2c.8 0 1.4.4 1.7 1.1l1.5 4.1c1 .3 1.7 1.2 1.7 2.3V17c0 .6-.4 1-1 1h-1v1.2c0 .5-.4.8-.8.8h-1.4c-.5 0-.8-.3-.8-.8V18H7.5v1.2c0 .5-.4.8-.8.8H5.3c-.5 0-.8-.3-.8-.8V18h-1c-.6 0-1-.4-1-1v-4.5c0-1.1.7-2 1.7-2.3zm2.1-.2h9.4l-1.1-3.1c-.1-.3-.4-.4-.6-.4H9c-.3 0-.5.2-.6.4zM6.5 15.3c.8 0 1.4-.6 1.4-1.4s-.6-1.4-1.4-1.4-1.4.6-1.4 1.4.6 1.4 1.4 1.4zm11 0c.8 0 1.4-.6 1.4-1.4s-.6-1.4-1.4-1.4-1.4.6-1.4 1.4.6 1.4 1.4 1.4z"/></svg></button>
+      <button class="t" data-ablauf="automatik" aria-label="Tor 1 Automatik"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 0 1-13.7 5.6M4 12a8 8 0 0 1 13.7-5.6"/><path d="M17.7 3v3.6h-3.6M6.3 21v-3.6h3.6"/><circle cx="12" cy="12" r="2.2"/><path d="M12 7.6v1.4M12 15v1.4M7.6 12h1.4M15 12h1.4M8.9 8.9l1 1M14.1 14.1l1 1M8.9 15.1l1-1M14.1 9.9l1-1"/></svg></button>
+    </div>{% endif %}
   </div>
   <div class="schild">{{ schild }}</div>
 </div>
 <div class="status" id="status">{{ hinweis }}</div>
-{% if ablaeufe %}<div class="extra">
-  <button data-ablauf="pkw">PKW</button><button data-ablauf="automatik">Tor 1 Automatik</button>
-</div>{% endif %}
 {% if gast %}<p class="muted" style="text-align:center">Gastzugang „{{ gast }}“ · gültig bis {{ bis }}</p>
 {% else %}{% if update_neu %}<p style="text-align:center"><a href="/verwaltung" style="background:#e3b341;color:#1a1a1a;padding:4px 10px;border-radius:12px;text-decoration:none;font-size:14px">⬆︎ Update verfügbar</a></p>{% endif %}<div class="unten"><a href="/konto">Mein Konto</a>{% if gaeste %}<a href="/gaeste">Gäste</a>{% endif %}{% if admin %}<a href="/verwaltung">Verwaltung</a>{% endif %}<a href="/logout">Abmelden</a></div>{% endif %}
 <script>
@@ -460,7 +467,7 @@ document.querySelectorAll('[data-aktion]').forEach(b => b.addEventListener('clic
   warte = false;
 }));
 document.querySelectorAll('[data-ablauf]').forEach(b => b.addEventListener('click', async () => {
-  if (warte) return; warte = true; vibrieren(15); dauerBlinken(); status.textContent = b.textContent + ' wird gestartet …';
+  if (warte) return; warte = true; vibrieren(15); blitz(b); dauerBlinken(); status.textContent = b.getAttribute('aria-label') + ' wird gestartet …';
   try { const j = await senden('/tor/ablauf', {ablauf: b.dataset.ablauf}); gewaehlt = 1; wahlZeit = Date.now();
         blinken('gruen', 3, 160, wahlZeigen); status.textContent = j.text;
   } catch (e) { blinken('rot', 4, 120, wahlZeigen); status.textContent = e.message; }
