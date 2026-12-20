@@ -897,6 +897,14 @@ def gaeste():
                 db().commit()
                 protokoll(g.user["name"], f"Gastzugang „{gz['name']}“ wieder freigegeben ({DAUERN[f['dauer']]})")
                 meldung = f"<p class='ok'>„{esc(gz['name'])}“ ist wieder freigegeben – derselbe Link gilt jetzt {esc(DAUERN[f['dauer']])}.</p>"
+        elif art == "loeschen":
+            # Eintrag ganz aus der Liste entfernen; ein noch aktiver Link funktioniert danach ebenfalls nicht mehr
+            gz = db().execute("SELECT * FROM gast WHERE id=?", (f.get("gid", ""),)).fetchone()
+            if gz:
+                db().execute("DELETE FROM gast WHERE id=?", (gz["id"],))
+                db().commit()
+                protokoll(g.user["name"], f"Gastzugang „{gz['name']}“ gelöscht")
+                meldung = "<p class='ok'>Gelöscht – der Eintrag ist aus der Liste verschwunden und der Link funktioniert nicht mehr.</p>"
     db().execute("DELETE FROM gast WHERE bis < ?", (time.time() - 365 * 86400,))   # ein Jahr nicht benutzt: aufräumen
     db().commit()
     liste = db().execute("SELECT * FROM gast ORDER BY id DESC LIMIT 100").fetchall()
@@ -921,7 +929,8 @@ def gaeste():
 {link_knoepfe}
 {f'<form method="post" style="margin-top:6px"><input type="hidden" name="art" value="widerrufen"><input type="hidden" name="gid" value="{gz["id"]}"><button class="rot" style="padding:6px 10px;min-height:36px">Zurückziehen</button></form>' if aktiv else ''}
 {f"""<form method="post" class="zeile" style="margin-top:6px"><input type="hidden" name="art" value="freigeben"><input type="hidden" name="gid" value="{gz["id"]}">
-<select name="dauer" style="padding:6px;width:auto">{kurz_wahl}</select><button class="grau" style="padding:6px 10px;min-height:36px;white-space:nowrap">{'Verlängern' if aktiv else 'Wieder freigeben'}</button></form>""" if not gz["endgueltig"] else '<div class="muted" style="margin-top:4px">verfällt endgültig</div>'}</td></tr>"""
+<select name="dauer" style="padding:6px;width:auto">{kurz_wahl}</select><button class="grau" style="padding:6px 10px;min-height:36px;white-space:nowrap">{'Verlängern' if aktiv else 'Wieder freigeben'}</button></form>""" if not gz["endgueltig"] else '<div class="muted" style="margin-top:4px">verfällt endgültig</div>'}
+<form method="post" style="margin-top:6px" onsubmit="return confirm('Diesen Gastzugang aus der Liste löschen? Der Link funktioniert danach nicht mehr.')"><input type="hidden" name="art" value="loeschen"><input type="hidden" name="gid" value="{gz["id"]}"><button class="grau" title="Löschen" style="padding:6px 10px;min-height:36px">🗑 Löschen</button></form></td></tr>"""
     tor_wahl = "".join(f'<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="tor" value="{t}" style="width:auto" {"checked" if t == 1 else ""}> Tor {t}</label>' for t in TORE)
     dauer_wahl = "".join(f'<option value="{k}" {"selected" if k == "8" else ""}>{v}</option>' for k, v in DAUERN.items())
     neu_link = ""
