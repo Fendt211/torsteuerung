@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from flask import Flask, request, session, redirect, g, jsonify, abort, render_template_string, Response
 from werkzeug.security import generate_password_hash, check_password_hash
 
-VERSION = "2026.12.20-29"
+VERSION = "2026.12.20-30"
 UPDATE_STANDARD = "https://raw.githubusercontent.com/Fendt211/torsteuerung/main/tor.py"
 HIER = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HIER, "tor.db")
@@ -925,12 +925,12 @@ def gaeste():
             link_knoepfe = ""
         stand = ("<span class='ok'>aktiv bis " + datetime.datetime.fromtimestamp(gz["bis"]).strftime("%d.%m. %H:%M") + "</span>" if aktiv
                  else "<span class='muted'>zurückgezogen</span>" if gz["widerrufen"] else "<span class='muted'>abgelaufen</span>")
-        zeilen += f"""<tr><td><b>{esc(gz['name'])}</b> · {stand}<br><span class="muted">Tor {esc(gz['tore'].replace(',', ', '))} · von {esc(gz['von'])} · {esc(gz['erstellt'])} · {gz['benutzt']}× benutzt</span>
+        zeilen += f"""<tr><td style="position:relative;padding-right:46px"><b>{esc(gz['name'])}</b> · {stand}<br><span class="muted">Tor {esc(gz['tore'].replace(',', ', '))} · von {esc(gz['von'])} · {esc(gz['erstellt'])} · {gz['benutzt']}× benutzt</span>
 {link_knoepfe}
 {f'<form method="post" style="margin-top:6px"><input type="hidden" name="art" value="widerrufen"><input type="hidden" name="gid" value="{gz["id"]}"><button class="rot" style="padding:6px 10px;min-height:36px">Zurückziehen</button></form>' if aktiv else ''}
 {f"""<form method="post" class="zeile" style="margin-top:6px"><input type="hidden" name="art" value="freigeben"><input type="hidden" name="gid" value="{gz["id"]}">
 <select name="dauer" style="padding:6px;width:auto">{kurz_wahl}</select><button class="grau" style="padding:6px 10px;min-height:36px;white-space:nowrap">{'Verlängern' if aktiv else 'Wieder freigeben'}</button></form>""" if not gz["endgueltig"] else '<div class="muted" style="margin-top:4px">verfällt endgültig</div>'}
-<form method="post" style="margin-top:6px" onsubmit="return confirm('Diesen Gastzugang aus der Liste löschen? Der Link funktioniert danach nicht mehr.')"><input type="hidden" name="art" value="loeschen"><input type="hidden" name="gid" value="{gz["id"]}"><button class="grau" title="Löschen" style="padding:6px 10px;min-height:36px">🗑 Löschen</button></form></td></tr>"""
+<form method="post" style="position:absolute;top:8px;right:8px;margin:0" onsubmit="return confirm('Diesen Gastzugang aus der Liste löschen? Der Link funktioniert danach nicht mehr.')"><input type="hidden" name="art" value="loeschen"><input type="hidden" name="gid" value="{gz["id"]}"><button class="rot" title="Löschen" aria-label="Löschen" style="padding:4px 8px;min-height:30px;width:auto;line-height:1">🗑</button></form></td></tr>"""
     tor_wahl = "".join(f'<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="tor" value="{t}" style="width:auto" {"checked" if t == 1 else ""}> Tor {t}</label>' for t in TORE)
     dauer_wahl = "".join(f'<option value="{k}" {"selected" if k == "8" else ""}>{v}</option>' for k, v in DAUERN.items())
     neu_link = ""
