@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from flask import Flask, request, session, redirect, g, jsonify, abort, render_template_string, Response
 from werkzeug.security import generate_password_hash, check_password_hash
 
-VERSION = "2026.12.20-30"
+VERSION = "2026.12.20-31"
 UPDATE_STANDARD = "https://raw.githubusercontent.com/Fendt211/torsteuerung/main/tor.py"
 HIER = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HIER, "tor.db")
@@ -193,8 +193,17 @@ class Relais:
         if not self.sim:
             try:
                 from gpiozero import OutputDevice
+                # Nach einem Update läuft der alte Prozess noch kurz und hält die Pins belegt:
+                # dann ein paar Sekunden warten, statt sofort „Pin is already in use“ zu melden.
                 for pin in list(TORE.values()) + list(TASTEN.values()):
-                    self.pins[pin] = OutputDevice(pin, active_high=False, initial_value=False)
+                    for versuch in range(20):
+                        try:
+                            self.pins[pin] = OutputDevice(pin, active_high=False, initial_value=False)
+                            break
+                        except Exception:
+                            if versuch == 19:
+                                raise
+                            time.sleep(1)
             except Exception as e:          # kein stiller Simulationsmodus: Fehler anzeigen statt „geklappt“
                 self.fehler = str(e)
                 print("GPIO nicht verfügbar:", e, file=sys.stderr)
