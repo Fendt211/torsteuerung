@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from flask import Flask, request, session, redirect, g, jsonify, abort, render_template_string, Response
 from werkzeug.security import generate_password_hash, check_password_hash
 
-VERSION = "2026.12.21-32"
+VERSION = "2026.12.21-33"
 UPDATE_STANDARD = "https://raw.githubusercontent.com/Fendt211/torsteuerung/main/tor.py"
 HIER = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HIER, "tor.db")
@@ -376,6 +376,7 @@ def schutz():
         return
     g.user = benutzer_aktuell()
     if not g.user:
+        session.clear()                     # wie in der Maschinen-App: alter Cookie wird gleich mit entfernt
         if request.path.startswith("/tor/"):
             return jsonify(ok=False, fehler="Bitte neu anmelden."), 401
         return redirect("/login")
