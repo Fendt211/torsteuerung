@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from flask import Flask, request, session, redirect, g, jsonify, abort, render_template_string, Response
 from werkzeug.security import generate_password_hash, check_password_hash
 
-VERSION = "2026.12.20-31"
+VERSION = "2026.12.21-32"
 UPDATE_STANDARD = "https://raw.githubusercontent.com/Fendt211/torsteuerung/main/tor.py"
 HIER = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HIER, "tor.db")
@@ -173,6 +173,13 @@ def zeiten():
         pkw, auto = 15, 3
     return pkw, auto
 
+def auto_hoch_s():
+    """Wie lange die Automatik das Tor hochfahren lässt, bevor Stopp kommt (Sekunden)."""
+    try:
+        return min(max(int(meta_get("auto_hoch_s", "15")), 3), 60)
+    except ValueError:
+        return 15
+
 def druckzeiten():
     """(Drückzeit, Pause) in Millisekunden aus den Einstellungen."""
     try:
@@ -262,7 +269,7 @@ class Steuerung:
         if name == "pkw":
             schritte = [("fahren", 1, "auf"), ("warten", pkw), ("fahren", 1, "stop")]
         else:   # automatik
-            schritte = [("fahren", 1, "auf"), ("warten", pkw), ("fahren", 1, "stop"),
+            schritte = [("fahren", 1, "auf"), ("warten", auto_hoch_s()), ("fahren", 1, "stop"),
                         ("warten", auto * 60), ("fahren", 1, "zu")]
 
         def lauf():
@@ -1289,10 +1296,12 @@ def einstellungen():
         if art == "einstellungen":
             try:
                 pkw, auto = int(f.get("pkw_s", "15")), int(f.get("auto_min", "3"))
+                ahoch = int(f.get("auto_hoch_s", "15"))
                 dr, pa = int(f.get("druecken_ms", DRUECKEN_MS)), int(f.get("pause_ms", PAUSE_MS))
-                if not (3 <= pkw <= 60 and 1 <= auto <= 30 and 100 <= dr <= 2000 and 0 <= pa <= 2000):
+                if not (3 <= pkw <= 60 and 3 <= ahoch <= 60 and 1 <= auto <= 30 and 100 <= dr <= 2000 and 0 <= pa <= 2000):
                     raise ValueError
                 meta_set("pkw_s", pkw)
+                meta_set("auto_hoch_s", ahoch)
                 meta_set("auto_min", auto)
                 meta_set("druecken_ms", dr)
                 meta_set("pause_ms", pa)
@@ -1303,7 +1312,7 @@ def einstellungen():
                 meta_set("adresse", adr)
                 meldung = "<p class='ok'>Gespeichert.</p>"
             except ValueError:
-                meldung = "<p class='fehler'>Bitte gültige Werte eingeben (PKW 3–60 s, Automatik 1–30 min, Tastendruck 100–2000 ms, Pause 0–2000 ms, Adresse mit https://).</p>"
+                meldung = "<p class='fehler'>Bitte gültige Werte eingeben (PKW 3–60 s, Automatik hochfahren 3–60 s, Automatik warten 1–30 min, Tastendruck 100–2000 ms, Pause 0–2000 ms, Adresse mit https://).</p>"
         elif art == "push":
             tok, gespeichert = po_sauber(f.get("po_token", "")), meta_get("po_token").strip()
             g.push_token = tok if (f.get("aktion") == "test" or (tok and not re.fullmatch(r"[A-Za-z0-9]{20,40}", tok))) else ""
@@ -1329,16 +1338,28 @@ def einstellungen():
         if art == "einstellungen":
             protokoll(g.user["name"], "Einstellungen geändert")
     pkw, auto = zeiten()
+    ahoch = auto_hoch_s()
     dr, pa = druckzeiten()
     inhalt = f"""<p><a class="back" href="/">‹ Zurück</a></p><h1>Einstellungen</h1>{meldung}
-<form method="post" class="box"><b>Tor</b><input type="hidden" name="art" value="einstellungen">
-<label>PKW: Tor 1 stoppt nach … Sekunden</label><input name="pkw_s" inputmode="numeric" value="{pkw}">
-<label>Automatik: Tor 1 schließt nach … Minuten</label><input name="auto_min" inputmode="numeric" value="{auto}">
+<form method="post" class="box"><input type="hidden" name="art" value="einstellungen">
+<style>.reiter-btn{{width:auto;padding:8px 12px;margin:0 6px 10px 0;background:#555}}.reiter-btn.an{{background:#2a7d46}}</style>
+<div><button type="button" class="reiter-btn an" data-reiter="r-auto">Automatik</button><button type="button" class="reiter-btn" data-reiter="r-pkw">PKW</button><button type="button" class="reiter-btn" data-reiter="r-taste">Tastendruck</button></div>
+<div id="r-auto" class="reiter-inhalt"><b>Tor-1-Automatik</b>
+<label>Tor 1 fährt hoch, Stopp nach … Sekunden</label><input name="auto_hoch_s" inputmode="numeric" value="{ahoch}">
+<label>Danach wartet das Tor … Minuten, dann schließt es automatisch</label><input name="auto_min" inputmode="numeric" value="{auto}">
+</div>
+<div id="r-pkw" class="reiter-inhalt" hidden><b>PKW</b>
+<label>Tor 1 fährt hoch, Stopp nach … Sekunden</label><input name="pkw_s" inputmode="numeric" value="{pkw}">
+</div>
+<div id="r-taste" class="reiter-inhalt" hidden><b>Tastendruck</b>
 <label>Tastendruck am Handsender: so lange wird eine Taste gedrückt (Millisekunden, 400 = 0,4 s)</label><input name="druecken_ms" inputmode="numeric" value="{dr}">
 <label>Pause zwischen Tor-Taste und Hoch/Stopp/Runter (Millisekunden)</label><input name="pause_ms" inputmode="numeric" value="{pa}">
+</div>
+<b>Allgemein</b>
 <label>Schriftzug unten am Handsender</label><input name="schild" value="{esc(meta_get('schild', 'TOR'))}" maxlength="16">
 <label>Adresse von unterwegs (für Gast-Links und den Kurzbefehl-Link in „Mein Konto“; leer = automatisch)</label><input name="adresse" placeholder="https://torsteuerung.xxxx.myfritz.net" value="{esc(meta_get('adresse'))}">
 <p><button>Speichern</button></p></form>
+<script>{{document.querySelectorAll('.reiter-btn').forEach(function(b){{b.onclick=function(){{document.querySelectorAll('.reiter-btn').forEach(function(x){{x.classList.toggle('an',x===b)}});document.querySelectorAll('.reiter-inhalt').forEach(function(d){{d.hidden=(d.id!==b.dataset.reiter)}});}};}});}}</script>
 <form method="post" class="box"><input type="hidden" name="art" value="push"><b>Push-Meldungen (Pushover)</b>
 <label>App-Token {'<span class="ok">(gespeichert)</span>' if meta_get("po_token").strip() else '<span class="muted">(noch nicht eingetragen)</span>'} <span class="muted">– derselbe wie in der Maschinen-App geht auch; leer lassen = unverändert</span></label>
 <input type="password" name="po_token" value="{esc(g.get('push_token', ''))}" autocomplete="off" autocapitalize="off" spellcheck="false" data-1p-ignore data-lpignore="true" placeholder="App-Token von pushover.net">
