@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from flask import Flask, request, session, redirect, g, jsonify, abort, render_template_string, Response
 from werkzeug.security import generate_password_hash, check_password_hash
 
-VERSION = "2026.12.21-33"
+VERSION = "2026.12.22-34"
 UPDATE_STANDARD = "https://raw.githubusercontent.com/Fendt211/torsteuerung/main/tor.py"
 HIER = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HIER, "tor.db")
@@ -190,42 +190,75 @@ def druckzeiten():
     return d, p
 
 # ---------- Relais ----------
+RELAIS_PORT = 8765                                     # Port des Relais-Dienstes auf dem Pi mit den Relais (relais_dienst.py)
+
+def relais_modus():
+    """„direkt“ = Relais hängt an diesem Gerät (Standard, wie bisher). „dienst“ = Befehl geht an den Relais-Dienst im Heimnetz."""
+    return "dienst" if meta_get("relais_modus", "direkt") == "dienst" else "direkt"
+
 class Relais:
-    """Schaltet die GPIOs (aktiv-low). Ohne gpiozero (z. B. am PC) läuft ein Simulationsmodus."""
+    """Schaltet die Relais, entweder direkt über die GPIOs (aktiv-low) oder über den Relais-Dienst im Heimnetz."""
     def __init__(self):
         self.log = deque(maxlen=200)
         self.sim = os.environ.get("TOR_SIMULATION") == "1"
         self.pins = {}
         self.fehler = ""
-        if not self.sim:
-            try:
-                from gpiozero import OutputDevice
-                # Nach einem Update läuft der alte Prozess noch kurz und hält die Pins belegt:
-                # dann ein paar Sekunden warten, statt sofort „Pin is already in use“ zu melden.
-                for pin in list(TORE.values()) + list(TASTEN.values()):
-                    for versuch in range(20):
-                        try:
-                            self.pins[pin] = OutputDevice(pin, active_high=False, initial_value=False)
-                            break
-                        except Exception:
-                            if versuch == 19:
-                                raise
-                            time.sleep(1)
-            except Exception as e:          # kein stiller Simulationsmodus: Fehler anzeigen statt „geklappt“
-                self.fehler = str(e)
-                print("GPIO nicht verfügbar:", e, file=sys.stderr)
+        if not self.sim and relais_modus() == "direkt":
+            self._gpio_oeffnen()
+
+    def _gpio_oeffnen(self):
+        try:
+            from gpiozero import OutputDevice
+            # Nach einem Update läuft der alte Prozess noch kurz und hält die Pins belegt:
+            # dann ein paar Sekunden warten, statt sofort „Pin is already in use“ zu melden.
+            for pin in list(TORE.values()) + list(TASTEN.values()):
+                for versuch in range(20):
+                    try:
+                        self.pins[pin] = OutputDevice(pin, active_high=False, initial_value=False)
+                        break
+                    except Exception:
+                        if versuch == 19:
+                            raise
+                        time.sleep(1)
+        except Exception as e:          # kein stiller Simulationsmodus: Fehler anzeigen statt „geklappt“
+            self.fehler = str(e)
+            print("GPIO nicht verfügbar:", e, file=sys.stderr)
+
+    def _ueber_dienst(self, pin, ms):
+        import json, urllib.request
+        ip, schl = meta_get("relais_ip").strip(), meta_get("relais_schluessel").strip()
+        if not ip or not schl:
+            raise RuntimeError("Relais-Dienst: IP oder Schlüssel fehlt (Einstellungen)")
+        anfrage = urllib.request.Request(
+            f"http://{ip}:{RELAIS_PORT}/druecken", data=json.dumps({"pin": pin, "ms": ms}).encode(), method="POST",
+            headers={"Content-Type": "application/json", "X-Relais-Schluessel": schl})
+        try:
+            with urllib.request.urlopen(anfrage, timeout=ms / 1000 + 5) as antwort:
+                ergebnis = json.loads(antwort.read() or b"{}")
+        except Exception as e:
+            raise RuntimeError("Relais-Dienst nicht erreichbar: " + str(e))
+        if not ergebnis.get("ok"):
+            raise RuntimeError("Relais-Dienst: " + str(ergebnis.get("fehler", "unbekannter Fehler")))
 
     def druecken(self, pin):
-        if self.fehler:
-            raise RuntimeError("GPIO nicht verfügbar: " + self.fehler)
+        ms = druckzeiten()[0]
         self.log.append((time.monotonic(), pin, "an"))
-        if not self.sim:
-            self.pins[pin].on()
         try:
-            time.sleep(druckzeiten()[0] / 1000 * FAKTOR)
+            if self.sim:
+                time.sleep(ms / 1000 * FAKTOR)
+            elif relais_modus() == "dienst":
+                self._ueber_dienst(pin, ms)
+            else:
+                if not self.pins and not self.fehler:      # Modus wurde erst nachträglich auf „direkt“ gestellt
+                    self._gpio_oeffnen()
+                if self.fehler:
+                    raise RuntimeError("GPIO nicht verfügbar: " + self.fehler)
+                self.pins[pin].on()
+                try:
+                    time.sleep(ms / 1000 * FAKTOR)
+                finally:
+                    self.pins[pin].off()
         finally:
-            if not self.sim:
-                self.pins[pin].off()
             self.log.append((time.monotonic(), pin, "aus"))
 
 class Steuerung:
@@ -1306,6 +1339,16 @@ def einstellungen():
                 meta_set("auto_min", auto)
                 meta_set("druecken_ms", dr)
                 meta_set("pause_ms", pa)
+                rmod = "dienst" if f.get("relais_modus") == "dienst" else "direkt"
+                rip, rschl = f.get("relais_ip", "").strip(), f.get("relais_schluessel", "").strip()
+                if rmod == "dienst" and not re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", rip):
+                    raise ValueError
+                if rmod == "dienst" and not (rschl or meta_get("relais_schluessel").strip()):
+                    raise ValueError
+                meta_set("relais_modus", rmod)
+                meta_set("relais_ip", rip)
+                if rschl:                                  # leer = bisheriger Schlüssel bleibt
+                    meta_set("relais_schluessel", rschl)
                 meta_set("schild", re.sub(r"[^\w ÄÖÜäöüß.-]", "", f.get("schild", "TOR"))[:16] or "TOR")
                 adr = f.get("adresse", "").strip().rstrip("/")
                 if adr and not re.fullmatch(r"https://[a-z0-9.-]+(:\d+)?", adr.lower()):
@@ -1313,7 +1356,7 @@ def einstellungen():
                 meta_set("adresse", adr)
                 meldung = "<p class='ok'>Gespeichert.</p>"
             except ValueError:
-                meldung = "<p class='fehler'>Bitte gültige Werte eingeben (PKW 3–60 s, Automatik hochfahren 3–60 s, Automatik warten 1–30 min, Tastendruck 100–2000 ms, Pause 0–2000 ms, Adresse mit https://).</p>"
+                meldung = "<p class='fehler'>Bitte gültige Werte eingeben (PKW 3–60 s, Automatik hochfahren 3–60 s, Automatik warten 1–30 min, Relais-IP im Format 192.168.x.x mit Schlüssel, Tastendruck 100–2000 ms, Pause 0–2000 ms, Adresse mit https://).</p>"
         elif art == "push":
             tok, gespeichert = po_sauber(f.get("po_token", "")), meta_get("po_token").strip()
             g.push_token = tok if (f.get("aktion") == "test" or (tok and not re.fullmatch(r"[A-Za-z0-9]{20,40}", tok))) else ""
@@ -1340,6 +1383,10 @@ def einstellungen():
             protokoll(g.user["name"], "Einstellungen geändert")
     pkw, auto = zeiten()
     ahoch = auto_hoch_s()
+    rm = relais_modus()
+    rm_direkt = " selected" if rm == "direkt" else ""
+    rm_dienst = " selected" if rm == "dienst" else ""
+    rschl_tip = "(gespeichert)" if meta_get("relais_schluessel").strip() else "(noch nicht eingetragen)"
     dr, pa = druckzeiten()
     inhalt = f"""<p><a class="back" href="/">‹ Zurück</a></p><h1>Einstellungen</h1>{meldung}
 <form method="post" class="box"><input type="hidden" name="art" value="einstellungen">
@@ -1356,6 +1403,11 @@ def einstellungen():
 <label>Tastendruck am Handsender: so lange wird eine Taste gedrückt (Millisekunden, 400 = 0,4 s)</label><input name="druecken_ms" inputmode="numeric" value="{dr}">
 <label>Pause zwischen Tor-Taste und Hoch/Stopp/Runter (Millisekunden)</label><input name="pause_ms" inputmode="numeric" value="{pa}">
 </div>
+<b>Relais</b>
+<label>Wo hängen die Relais?</label>
+<select name="relais_modus" style="padding:8px"><option value="direkt"{rm_direkt}>direkt an diesem Gerät (Standard, Pi mit Relais)</option><option value="dienst"{rm_dienst}>über Relais-Dienst auf einem anderen Pi im Heimnetz</option></select>
+<label>IP-Adresse des Pi mit den Relais (nur bei „über Relais-Dienst“)</label><input name="relais_ip" inputmode="numeric" placeholder="192.168.178.xx" value="{esc(meta_get('relais_ip'))}">
+<label>Schlüssel des Relais-Dienstes {rschl_tip} – leer lassen = unverändert</label><input type="password" name="relais_schluessel" autocomplete="off" autocapitalize="off" spellcheck="false" data-1p-ignore data-lpignore="true" placeholder="Schlüssel aus der .env auf dem Relais-Pi">
 <b>Allgemein</b>
 <label>Schriftzug unten am Handsender</label><input name="schild" value="{esc(meta_get('schild', 'TOR'))}" maxlength="16">
 <label>Adresse von unterwegs (für Gast-Links und den Kurzbefehl-Link in „Mein Konto“; leer = automatisch)</label><input name="adresse" placeholder="https://torsteuerung.xxxx.myfritz.net" value="{esc(meta_get('adresse'))}">
