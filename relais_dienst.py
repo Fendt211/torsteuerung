@@ -14,7 +14,7 @@ from gpiozero import OutputDevice
 SCHLUESSEL = os.environ.get("RELAIS_SCHLUESSEL", "")
 ERLAUBT = set(os.environ.get("RELAIS_ERLAUBT", "").split(","))
 PORT = int(os.environ.get("RELAIS_PORT", "8765"))
-ERLAUBTE_PINS = {4, 17, 18, 22, 27}          # Tasten des Handsenders, wie in tor.py
+ERLAUBTE_PINS = {int(x) for x in os.environ.get("RELAIS_PINS", "4,17,18,22,27").split(",")}   # wie die GPIO-Pins in der Tor-App
 MAX_MS = 2000
 
 pins = {p: OutputDevice(p, active_high=False, initial_value=False) for p in ERLAUBTE_PINS}
