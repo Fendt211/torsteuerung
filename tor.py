@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from flask import Flask, request, session, redirect, g, jsonify, abort, render_template_string, Response
 from werkzeug.security import generate_password_hash, check_password_hash
 
-VERSION = "2026.12.22-34"
+VERSION = "2026.12.22-35"
 UPDATE_STANDARD = "https://raw.githubusercontent.com/Fendt211/torsteuerung/main/tor.py"
 HIER = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HIER, "tor.db")
@@ -196,6 +196,24 @@ def relais_modus():
     """„direkt“ = Relais hängt an diesem Gerät (Standard, wie bisher). „dienst“ = Befehl geht an den Relais-Dienst im Heimnetz."""
     return "dienst" if meta_get("relais_modus", "direkt") == "dienst" else "direkt"
 
+def gpio_pin(k, standard):
+    try:
+        p = int(meta_get(k, str(standard)))
+        return p if 2 <= p <= 27 else standard
+    except ValueError:
+        return standard
+
+def gpio_tor(tor):
+    """GPIO-Nummer des Tors (einstellbar, Standard aus TORE)."""
+    return gpio_pin(f"gpio_tor{tor}", TORE[tor])
+
+def gpio_taste(aktion):
+    """GPIO-Nummer der Taste Hoch/Stopp/Runter (einstellbar, Standard aus TASTEN)."""
+    return gpio_pin(f"gpio_{aktion}", TASTEN[aktion])
+
+def alle_gpios():
+    return [gpio_tor(t) for t in TORE] + [gpio_taste(a) for a in TASTEN]
+
 class Relais:
     """Schaltet die Relais, entweder direkt über die GPIOs (aktiv-low) oder über den Relais-Dienst im Heimnetz."""
     def __init__(self):
@@ -206,23 +224,34 @@ class Relais:
         if not self.sim and relais_modus() == "direkt":
             self._gpio_oeffnen()
 
+    def _pin_oeffnen(self, pin):
+        from gpiozero import OutputDevice
+        # Nach einem Update läuft der alte Prozess noch kurz und hält die Pins belegt:
+        # dann ein paar Sekunden warten, statt sofort „Pin is already in use“ zu melden.
+        for versuch in range(20):
+            try:
+                self.pins[pin] = OutputDevice(pin, active_high=False, initial_value=False)
+                return
+            except Exception:
+                if versuch == 19:
+                    raise
+                time.sleep(1)
+
     def _gpio_oeffnen(self):
         try:
-            from gpiozero import OutputDevice
-            # Nach einem Update läuft der alte Prozess noch kurz und hält die Pins belegt:
-            # dann ein paar Sekunden warten, statt sofort „Pin is already in use“ zu melden.
-            for pin in list(TORE.values()) + list(TASTEN.values()):
-                for versuch in range(20):
-                    try:
-                        self.pins[pin] = OutputDevice(pin, active_high=False, initial_value=False)
-                        break
-                    except Exception:
-                        if versuch == 19:
-                            raise
-                        time.sleep(1)
+            for pin in alle_gpios():
+                self._pin_oeffnen(pin)
         except Exception as e:          # kein stiller Simulationsmodus: Fehler anzeigen statt „geklappt“
             self.fehler = str(e)
             print("GPIO nicht verfügbar:", e, file=sys.stderr)
+
+    def schliessen(self):
+        for geraet in self.pins.values():
+            try:
+                geraet.close()
+            except Exception:
+                pass
+        self.pins = {}
 
     def _ueber_dienst(self, pin, ms):
         import json, urllib.request
@@ -249,10 +278,15 @@ class Relais:
             elif relais_modus() == "dienst":
                 self._ueber_dienst(pin, ms)
             else:
-                if not self.pins and not self.fehler:      # Modus wurde erst nachträglich auf „direkt“ gestellt
+                if not self.pins and not self.fehler:      # Modus oder Pins wurden erst nachträglich geändert
                     self._gpio_oeffnen()
                 if self.fehler:
                     raise RuntimeError("GPIO nicht verfügbar: " + self.fehler)
+                if pin not in self.pins:
+                    try:
+                        self._pin_oeffnen(pin)
+                    except Exception as e:
+                        raise RuntimeError("GPIO %d nicht verfügbar: %s" % (pin, e))
                 self.pins[pin].on()
                 try:
                     time.sleep(ms / 1000 * FAKTOR)
@@ -273,7 +307,7 @@ class Steuerung:
 
     def _waehlen(self, tor):
         if self.gewaehlt[0] != tor or time.monotonic() - self.gewaehlt[1] > WAHL_GILT * FAKTOR:
-            self.relais.druecken(TORE[tor])
+            self.relais.druecken(gpio_tor(tor))
             time.sleep(druckzeiten()[1] / 1000 * FAKTOR)
         self.gewaehlt = (tor, time.monotonic())
 
@@ -286,14 +320,14 @@ class Steuerung:
     def waehlen(self, tor):
         self.ablauf_stoppen()
         with self.sperre:
-            self.relais.druecken(TORE[tor])
+            self.relais.druecken(gpio_tor(tor))
             self.gewaehlt = (tor, time.monotonic())
 
     def fahren(self, tor, aktion):
         self.ablauf_stoppen()
         with self.sperre:
             self._waehlen(tor)
-            self.relais.druecken(TASTEN[aktion])
+            self.relais.druecken(gpio_taste(aktion))
             self.gewaehlt = (tor, time.monotonic())
 
     def starte_ablauf(self, name, wer):
@@ -316,7 +350,7 @@ class Steuerung:
                         if self.abbruch.is_set():
                             return
                         self._waehlen(s[1])
-                        self.relais.druecken(TASTEN[s[2]])
+                        self.relais.druecken(gpio_taste(s[2]))
             self.ablauf_name = ""
 
         self.ablauf_name = name
@@ -1349,6 +1383,16 @@ def einstellungen():
                 meta_set("relais_ip", rip)
                 if rschl:                                  # leer = bisheriger Schlüssel bleibt
                     meta_set("relais_schluessel", rschl)
+                pins_neu = {k: int(f.get(k, "0")) for k in ("gpio_tor1", "gpio_tor2", "gpio_auf", "gpio_stop", "gpio_zu")}
+                if any(not (2 <= v <= 27) for v in pins_neu.values()) or len(set(pins_neu.values())) != 5:
+                    raise ValueError                       # fünf verschiedene GPIO-Nummern von 2 bis 27
+                pins_alt = alle_gpios()
+                for k, v in pins_neu.items():
+                    meta_set(k, v)
+                if alle_gpios() != pins_alt:               # neue Pins: Relais-Verbindung neu aufbauen
+                    s_alt = steuerung()
+                    s_alt.relais.schliessen()
+                    s_alt.relais = Relais()
                 meta_set("schild", re.sub(r"[^\w ÄÖÜäöüß.-]", "", f.get("schild", "TOR"))[:16] or "TOR")
                 adr = f.get("adresse", "").strip().rstrip("/")
                 if adr and not re.fullmatch(r"https://[a-z0-9.-]+(:\d+)?", adr.lower()):
@@ -1387,11 +1431,12 @@ def einstellungen():
     rm_direkt = " selected" if rm == "direkt" else ""
     rm_dienst = " selected" if rm == "dienst" else ""
     rschl_tip = "(gespeichert)" if meta_get("relais_schluessel").strip() else "(noch nicht eingetragen)"
+    g_tor1, g_tor2, g_auf, g_stop, g_zu = gpio_tor(1), gpio_tor(2), gpio_taste("auf"), gpio_taste("stop"), gpio_taste("zu")
     dr, pa = druckzeiten()
     inhalt = f"""<p><a class="back" href="/">‹ Zurück</a></p><h1>Einstellungen</h1>{meldung}
 <form method="post" class="box"><input type="hidden" name="art" value="einstellungen">
 <style>.reiter-btn{{width:auto;padding:8px 12px;margin:0 6px 10px 0;background:#555}}.reiter-btn.an{{background:#2a7d46}}</style>
-<div><button type="button" class="reiter-btn an" data-reiter="r-auto">Automatik</button><button type="button" class="reiter-btn" data-reiter="r-pkw">PKW</button><button type="button" class="reiter-btn" data-reiter="r-taste">Tastendruck</button></div>
+<div><button type="button" class="reiter-btn an" data-reiter="r-auto">Automatik</button><button type="button" class="reiter-btn" data-reiter="r-pkw">PKW</button><button type="button" class="reiter-btn" data-reiter="r-taste">Tastendruck</button><button type="button" class="reiter-btn" data-reiter="r-relais">Relais</button></div>
 <div id="r-auto" class="reiter-inhalt"><b>Tor-1-Automatik</b>
 <label>Tor 1 fährt hoch, Stopp nach … Sekunden</label><input name="auto_hoch_s" inputmode="numeric" value="{ahoch}">
 <label>Danach wartet das Tor … Minuten, dann schließt es automatisch</label><input name="auto_min" inputmode="numeric" value="{auto}">
@@ -1403,11 +1448,18 @@ def einstellungen():
 <label>Tastendruck am Handsender: so lange wird eine Taste gedrückt (Millisekunden, 400 = 0,4 s)</label><input name="druecken_ms" inputmode="numeric" value="{dr}">
 <label>Pause zwischen Tor-Taste und Hoch/Stopp/Runter (Millisekunden)</label><input name="pause_ms" inputmode="numeric" value="{pa}">
 </div>
-<b>Relais</b>
+<div id="r-relais" class="reiter-inhalt" hidden><b>Relais</b>
 <label>Wo hängen die Relais?</label>
 <select name="relais_modus" style="padding:8px"><option value="direkt"{rm_direkt}>direkt an diesem Gerät (Standard, Pi mit Relais)</option><option value="dienst"{rm_dienst}>über Relais-Dienst auf einem anderen Pi im Heimnetz</option></select>
 <label>IP-Adresse des Pi mit den Relais (nur bei „über Relais-Dienst“)</label><input name="relais_ip" inputmode="numeric" placeholder="192.168.178.xx" value="{esc(meta_get('relais_ip'))}">
 <label>Schlüssel des Relais-Dienstes {rschl_tip} – leer lassen = unverändert</label><input type="password" name="relais_schluessel" autocomplete="off" autocapitalize="off" spellcheck="false" data-1p-ignore data-lpignore="true" placeholder="Schlüssel aus der .env auf dem Relais-Pi">
+<b>GPIO-Pins</b> <span class="muted">(nur bei „direkt an diesem Gerät“, Standard in Klammern)</span>
+<label>Tor 1 (4)</label><input name="gpio_tor1" inputmode="numeric" value="{g_tor1}">
+<label>Tor 2 (17)</label><input name="gpio_tor2" inputmode="numeric" value="{g_tor2}">
+<label>Hoch (18)</label><input name="gpio_auf" inputmode="numeric" value="{g_auf}">
+<label>Stopp (27)</label><input name="gpio_stop" inputmode="numeric" value="{g_stop}">
+<label>Runter (22)</label><input name="gpio_zu" inputmode="numeric" value="{g_zu}">
+</div>
 <b>Allgemein</b>
 <label>Schriftzug unten am Handsender</label><input name="schild" value="{esc(meta_get('schild', 'TOR'))}" maxlength="16">
 <label>Adresse von unterwegs (für Gast-Links und den Kurzbefehl-Link in „Mein Konto“; leer = automatisch)</label><input name="adresse" placeholder="https://torsteuerung.xxxx.myfritz.net" value="{esc(meta_get('adresse'))}">
