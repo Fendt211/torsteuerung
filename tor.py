@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from flask import Flask, request, session, redirect, g, jsonify, abort, render_template_string, Response
 from werkzeug.security import generate_password_hash, check_password_hash
 
-VERSION = "2026.12.31-37"
+VERSION = "2026.12.31-38"
 UPDATE_STANDARD = "https://raw.githubusercontent.com/Fendt211/torsteuerung/main/tor.py"
 HIER = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HIER, "tor.db")
@@ -1568,12 +1568,12 @@ def positionen_box(offen=False):
     pkw, auto = zeiten()
     zeilen = "".join(
         f"""<form method="post" class="zeile" style="margin:6px 0;justify-content:space-between"><input type="hidden" name="art" value="pos_weg"><input type="hidden" name="pid" value="{r[0]}">
-<span><b>{esc(r[1])}</b> <span class="muted">· {r[2]} s hoch · zu nach {fmt_min(r[3]) + ' min' if r[3] else 'Standard (' + fmt_min(auto) + ' min)'}</span></span><button class="rot" style="padding:6px 12px;min-height:36px">Löschen</button></form>"""
+<span><b>{esc(r[1])}</b> <span class="muted">· {r[2]} s hoch · zu nach {fmt_min(r[3]) + ' min' if r[3] else 'Standard (' + fmt_min(auto) + ' min)'}</span></span><span class="zeile"><button type="button" class="grau" style="padding:6px 12px;min-height:36px" data-n="{esc(r[1])}" data-s="{r[2]}" data-z="{fmt_min(r[3]) if r[3] else ''}" onclick="var d=document.getElementById('pos-neu'),f=d.querySelector('form'),b=this;d.open=true;f.name.value=b.dataset.n;f.sekunden.value=b.dataset.s;f.zu_min.value=b.dataset.z;d.scrollIntoView({{behavior:'smooth',block:'center'}});f.sekunden.focus()">Ändern</button><button class="rot" style="padding:6px 12px;min-height:36px">Löschen</button></span></form>"""
         for r in db().execute("SELECT id, name, sekunden, zu_min FROM positionen ORDER BY sekunden, name"))
     return f"""<div class="box"><b>Positionen (Kurzbefehl)</b>
 <p class="muted">Eine Position ist eine Höhe: das Tor fährt so viele Sekunden hoch und bleibt dann stehen. Bei „Automatik“ schließt es nach der eingestellten Zeit wieder. Im Kurzbefehl gibst du nur den Namen an. Fest dabei: <b>PKW</b> ({pkw} s hoch, siehe oben).</p>
 {zeilen or '<p class="muted">Noch keine eigenen Positionen.</p>'}
-<details style="margin-top:8px;border-top:1px solid #333;padding-top:8px"{' open' if offen else ''}><summary><b>＋ Neue Position hinzufügen</b> <span class="muted">(oder bestehende ändern)</span></summary>
+<details id="pos-neu" style="margin-top:8px;border-top:1px solid #333;padding-top:8px"{' open' if offen else ''}><summary><b>＋ Neue Position hinzufügen</b> <span class="muted">(zum Ändern bei der Position „Ändern“ antippen)</span></summary>
 <form method="post"><input type="hidden" name="art" value="pos_neu">
 <label>Name (z. B. Traktor)</label><input name="name" maxlength="30" autocapitalize="words" required>
 <label>Hochfahren: … Sekunden</label><input name="sekunden" inputmode="numeric" required>
