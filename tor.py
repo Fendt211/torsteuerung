@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from flask import Flask, request, session, redirect, g, jsonify, abort, render_template_string, Response
 from werkzeug.security import generate_password_hash, check_password_hash
 
-VERSION = "2026.12.31-39"
+VERSION = "2026.12.31-40"
 UPDATE_STANDARD = "https://raw.githubusercontent.com/Fendt211/torsteuerung/main/tor.py"
 HIER = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HIER, "tor.db")
@@ -123,6 +123,11 @@ def init_db():
     if "po_key" not in [r[1] for r in c.execute("PRAGMA table_info(benutzer)")]:
         c.execute("ALTER TABLE benutzer ADD COLUMN po_key TEXT")              # eigener Pushover-User-Key
     c.execute("CREATE TABLE IF NOT EXISTS positionen(id INTEGER PRIMARY KEY, name TEXT UNIQUE COLLATE NOCASE, sekunden INT, zu_min INT)")   # benannte Öffnungshöhen (Sekunden hoch) mit eigener Zeit bis zum Schließen (Minuten, leer = Standard)
+    if not c.execute("SELECT 1 FROM meta WHERE k='pos_seed'").fetchone():      # einmalig: PKW und Automatik als ganz normale Positionen anlegen
+        mg = lambda k, d: (c.execute("SELECT v FROM meta WHERE k=?", (k,)).fetchone() or [d])[0]
+        c.execute("INSERT OR IGNORE INTO positionen(name,sekunden,zu_min) VALUES('PKW',?,NULL)", (int(mg("pkw_s", 15)),))
+        c.execute("INSERT OR IGNORE INTO positionen(name,sekunden,zu_min) VALUES('Automatik',?,?)", (int(mg("auto_hoch_s", 15)), float(str(mg("auto_min", 3)).replace(",", "."))))
+        c.execute("INSERT OR REPLACE INTO meta VALUES('pos_seed','1')")
     c.execute("CREATE TABLE IF NOT EXISTS melden(empf INTEGER, quelle TEXT, PRIMARY KEY(empf, quelle))")   # wer meldet wem (quelle: 'gaeste' oder 'u:<id>')
     if "link_krypt" not in [r[1] for r in c.execute("PRAGMA table_info(gast)")]:
         c.execute("ALTER TABLE gast ADD COLUMN link_krypt TEXT")              # Gast-Token verschlüsselt, damit der Link erneut geteilt werden kann
@@ -177,24 +182,41 @@ def fmt_min(x):
     """1.5 -> „1,5“, 3.0 -> „3“"""
     return str(minuten(x)).replace(".", ",")
 
-def zeiten():
+def pos_zeile(name):
+    """(Sekunden hoch, Minuten bis zu) der Position mit diesem Namen oder None."""
     try:
-        pkw = min(max(int(meta_get("pkw_s", "15")), 3), 60)
-        auto = min(max(minuten(meta_get("auto_min", "3")), 0.5), 30)
+        r = sqlite3.connect(DB).execute("SELECT sekunden, zu_min FROM positionen WHERE name=?", (name,)).fetchone()
+    except sqlite3.Error:
+        r = None
+    return (r[0], r[1]) if r else None
+
+def zeiten():
+    """(PKW: Sekunden hoch, Automatik: Minuten bis zu). Kommt aus den Positionen „PKW“ und „Automatik“; fehlen sie, gelten die alten Standardwerte."""
+    try:
+        z = pos_zeile("PKW")
+        pkw = min(max(int(z[0] if z else meta_get("pkw_s", "15")), 1), 120)
+        z = pos_zeile("Automatik")
+        auto = min(max(minuten(z[1] if z and z[1] else meta_get("auto_min", "3")), 0.5), 240)
     except ValueError:
         pkw, auto = 15, 3
     return pkw, auto
 
-POS_RESERVIERT = ("pkw", "automatik", "auf", "stop", "zu")
+def auto_hoch_s():
+    """Wie lange die Automatik das Tor hochfahren lässt, bevor Stopp kommt (Sekunden)."""
+    try:
+        z = pos_zeile("Automatik")
+        return min(max(int(z[0] if z else meta_get("auto_hoch_s", "15")), 1), 120)
+    except ValueError:
+        return 15
+
+POS_RESERVIERT = ("auf", "stop", "zu")
 
 def positionen():
-    """Alle Positionen als Liste (Name, Sekunden hoch, Minuten bis zu oder None): „PKW“ aus den Einstellungen plus die selbst angelegten."""
-    lst = [("PKW", zeiten()[0], None)]
+    """Alle Positionen als Liste (Name, Sekunden hoch, Minuten bis zu oder None)."""
     try:
-        lst += [(r[0], r[1], r[2]) for r in sqlite3.connect(DB).execute("SELECT name, sekunden, zu_min FROM positionen ORDER BY sekunden, name")]
+        return [(r[0], r[1], r[2]) for r in sqlite3.connect(DB).execute("SELECT name, sekunden, zu_min FROM positionen ORDER BY sekunden, name")]
     except sqlite3.Error:
-        pass
-    return lst
+        return []
 
 def position_finden(name):
     """Position zum (tolerant eingegebenen) Namen: (Anzeigename, Sekunden, Minuten bis zu) oder None."""
@@ -203,13 +225,6 @@ def position_finden(name):
         if pos[0].lower() == n:
             return pos
     return None
-
-def auto_hoch_s():
-    """Wie lange die Automatik das Tor hochfahren lässt, bevor Stopp kommt (Sekunden)."""
-    try:
-        return min(max(int(meta_get("auto_hoch_s", "15")), 3), 60)
-    except ValueError:
-        return 15
 
 def druckzeiten():
     """(Drückzeit, Pause) in Millisekunden aus den Einstellungen."""
@@ -852,9 +867,9 @@ def tor_push(quelle, akteur_id, wer, text):
     except Exception as e:
         print("Push-Fehler:", e, file=sys.stderr)
 
-def ablauf_starten(name, wer, uid=None, pos=None):
+def ablauf_starten(name, wer, uid=None, pos=None, nur_pos=False):
     """name: pkw oder automatik; pos: optional (Positionsname, Sekunden, Minuten bis zu) – dann gilt diese Höhe statt der Standardzeit."""
-    sek, label = (pos[1], f"{NAMEN[name]} · {pos[0]}") if pos else (None, NAMEN[name])
+    sek, label = (pos[1], f"Position {pos[0]}" if nur_pos else f"{NAMEN[name]} · {pos[0]}") if pos else (None, NAMEN[name])
     zu = pos[2] if pos else None
     steuerung().starte_ablauf(name, wer, sek, label, zu)
     protokoll(wer, f"Ablauf „{label}“ gestartet")
@@ -864,7 +879,8 @@ def ablauf_starten(name, wer, uid=None, pos=None):
     hoch = sek or (pkw if name == "pkw" else auto_hoch_s())
     auto = zu or auto
     wo = f" (Position {pos[0]})" if pos else ""
-    return (f"PKW{wo}: Tor 1 öffnet, Stopp nach {hoch} s" if name == "pkw"
+    return (f"Position {pos[0]}: Tor 1 öffnet, Stopp nach {hoch} s" if nur_pos and pos else
+            f"PKW{wo}: Tor 1 öffnet, Stopp nach {hoch} s" if name == "pkw"
             else f"Automatik{wo}: Tor 1 öffnet {hoch} s, schließt nach {fmt_min(auto)} min wieder")
 
 @app.route("/tor/ablauf", methods=["POST"])
@@ -899,6 +915,7 @@ def api_fahren():
         return jsonify(ok=False, fehler="Schlüssel ungültig."), 403
     ablauf, posname = d.get("ablauf"), d.get("position")
     if ablauf or posname:
+        nur_pos = not ablauf
         ablauf = ablauf or "pkw"                       # nur Position angegeben: hochfahren und stoppen
         if ablauf not in ("pkw", "automatik"):
             return jsonify(ok=False, fehler="Unbekannter Ablauf."), 400
@@ -909,7 +926,9 @@ def api_fahren():
             pos = position_finden(posname)
             if not pos:
                 return jsonify(ok=False, fehler=f"Position „{posname}“ gibt es nicht. Vorhanden: " + ", ".join(x[0] for x in positionen())), 400
-        return jsonify(ok=True, text=ablauf_starten(ablauf, u["name"] + " (Kurzbefehl)", u["id"], pos))
+        if pos and pos[0].lower() == "automatik" and not d.get("ablauf"):   # nur „Automatik“ gewählt = die Automatik mit ihren Werten
+            ablauf, pos = "automatik", None
+        return jsonify(ok=True, text=ablauf_starten(ablauf, u["name"] + " (Kurzbefehl)", u["id"], pos, nur_pos and bool(pos)))
     tor, aktion = tor_aus(d), d.get("aktion")
     if not tor or aktion not in TASTEN:
         return jsonify(ok=False, fehler="tor (1 oder 2) und aktion (auf, stop, zu) angeben. Angekommen: tor=" + repr(d.get("tor")) + ", aktion=" + repr(d.get("aktion"))), 400
@@ -1425,14 +1444,9 @@ def einstellungen():
         f, art = request.form, request.form.get("art")
         if art == "einstellungen":
             try:
-                pkw, auto = int(f.get("pkw_s", "15")), minuten(f.get("auto_min", "3"))
-                ahoch = int(f.get("auto_hoch_s", "15"))
                 dr, pa = int(f.get("druecken_ms", DRUECKEN_MS)), int(f.get("pause_ms", PAUSE_MS))
-                if not (3 <= pkw <= 60 and 3 <= ahoch <= 60 and 0.5 <= auto <= 30 and 100 <= dr <= 2000 and 0 <= pa <= 2000):
+                if not (100 <= dr <= 2000 and 0 <= pa <= 2000):
                     raise ValueError
-                meta_set("pkw_s", pkw)
-                meta_set("auto_hoch_s", ahoch)
-                meta_set("auto_min", auto)
                 meta_set("druecken_ms", dr)
                 meta_set("pause_ms", pa)
                 rmod = "dienst" if f.get("relais_modus") == "dienst" else "direkt"
@@ -1462,7 +1476,7 @@ def einstellungen():
                 meta_set("adresse", adr)
                 meldung = "<p class='ok'>Gespeichert.</p>"
             except ValueError:
-                meldung = "<p class='fehler'>Bitte gültige Werte eingeben (PKW 3–60 s, Automatik hochfahren 3–60 s, Automatik warten 0,5–30 min, auch 1,5 möglich, Relais-IP im Format 192.168.x.x mit Schlüssel, Tastendruck 100–2000 ms, Pause 0–2000 ms, Adresse mit https://).</p>"
+                meldung = "<p class='fehler'>Bitte gültige Werte eingeben (Relais-IP im Format 192.168.x.x mit Schlüssel, Tastendruck 100–2000 ms, Pause 0–2000 ms, Adresse mit https://).</p>"
         elif art == "pos_neu":
             name = re.sub(r"\s+", " ", f.get("name", "")).strip()
             try:
@@ -1475,7 +1489,7 @@ def einstellungen():
             if not name or len(name) > 30 or not re.fullmatch(r"[\wäöüÄÖÜß .\-]+", name):
                 meldung = "<p class='fehler'>Bitte einen Namen eingeben (höchstens 30 Zeichen, Buchstaben, Zahlen, Leerzeichen).</p>"
             elif name.lower() in POS_RESERVIERT:
-                meldung = "<p class='fehler'>Dieser Name ist fest vergeben („PKW“) oder reserviert.</p>"
+                meldung = "<p class='fehler'>Dieser Name ist reserviert.</p>"
             elif sek is None:
                 meldung = "<p class='fehler'>Hochfahren: 1–120 Sekunden. Schließen nach: 0,5–240 Minuten (z. B. 1,5) oder leer lassen.</p>"
             else:
@@ -1523,15 +1537,8 @@ def einstellungen():
     inhalt = f"""<p><a class="back" href="/">‹ Zurück</a></p><h1>Einstellungen</h1>{meldung}
 <form method="post" class="box"><input type="hidden" name="art" value="einstellungen">
 <style>.reiter-btn{{width:auto;padding:8px 12px;margin:0 6px 10px 0;background:#555}}.reiter-btn.an{{background:#2a7d46}}</style>
-<div><button type="button" class="reiter-btn an" data-reiter="r-auto">Automatik</button><button type="button" class="reiter-btn" data-reiter="r-pkw">PKW</button><button type="button" class="reiter-btn" data-reiter="r-taste">Tastendruck</button><button type="button" class="reiter-btn" data-reiter="r-relais">Relais</button></div>
-<div id="r-auto" class="reiter-inhalt"><b>Tor-1-Automatik</b>
-<label>Tor 1 fährt hoch, Stopp nach … Sekunden</label><input name="auto_hoch_s" inputmode="numeric" value="{ahoch}">
-<label>Danach wartet das Tor … Minuten, dann schließt es automatisch</label><input name="auto_min" inputmode="decimal" value="{fmt_min(auto)}">
-</div>
-<div id="r-pkw" class="reiter-inhalt" hidden><b>PKW</b>
-<label>Tor 1 fährt hoch, Stopp nach … Sekunden</label><input name="pkw_s" inputmode="numeric" value="{pkw}">
-</div>
-<div id="r-taste" class="reiter-inhalt" hidden><b>Tastendruck</b>
+<div><button type="button" class="reiter-btn an" data-reiter="r-taste">Tastendruck</button><button type="button" class="reiter-btn" data-reiter="r-relais">Relais</button></div>
+<div id="r-taste" class="reiter-inhalt"><b>Tastendruck</b>
 <label>Tastendruck am Handsender: so lange wird eine Taste gedrückt (Millisekunden, 400 = 0,4 s)</label><input name="druecken_ms" inputmode="numeric" value="{dr}">
 <label>Pause zwischen Tor-Taste und Hoch/Stopp/Runter (Millisekunden)</label><input name="pause_ms" inputmode="numeric" value="{pa}">
 </div>
@@ -1564,20 +1571,25 @@ def einstellungen():
     return seite("Einstellungen", inhalt)
 
 def positionen_box(offen=False):
-    """Einstellungen: benannte Öffnungshöhen mit eigener Schließzeit – im Kurzbefehl über das Feld position."""
-    pkw, auto = zeiten()
-    zeilen = "".join(
-        f"""<form method="post" class="zeile" style="margin:6px 0;justify-content:space-between"><input type="hidden" name="art" value="pos_weg"><input type="hidden" name="pid" value="{r[0]}">
-<span data-n="{esc(r[1])}" data-s="{r[2]}" data-z="{fmt_min(r[3]) if r[3] else ''}" style="cursor:pointer;flex:1" onclick="var d=document.getElementById('pos-neu'),f=d.querySelector('form'),b=this;d.open=true;f.name.value=b.dataset.n;f.sekunden.value=b.dataset.s;f.zu_min.value=b.dataset.z;d.scrollIntoView({{behavior:'smooth',block:'center'}});f.sekunden.focus()"><b>{esc(r[1])}</b> <span class="muted">· {r[2]} s hoch · zu nach {fmt_min(r[3]) + ' min' if r[3] else 'Standard (' + fmt_min(auto) + ' min)'}</span></span><span class="zeile"><button type="button" class="grau" style="padding:6px 12px;min-height:36px" data-n="{esc(r[1])}" data-s="{r[2]}" data-z="{fmt_min(r[3]) if r[3] else ''}" onclick="var d=document.getElementById('pos-neu'),f=d.querySelector('form'),b=this;d.open=true;f.name.value=b.dataset.n;f.sekunden.value=b.dataset.s;f.zu_min.value=b.dataset.z;d.scrollIntoView({{behavior:'smooth',block:'center'}});f.sekunden.focus()">Ändern</button><button class="rot" style="padding:6px 12px;min-height:36px">Löschen</button></span></form>"""
-        for r in db().execute("SELECT id, name, sekunden, zu_min FROM positionen ORDER BY sekunden, name"))
-    return f"""<div class="box"><b>Positionen (Kurzbefehl)</b>
-<p class="muted">Eine Position ist eine Höhe: das Tor fährt so viele Sekunden hoch und bleibt dann stehen. Bei „Automatik“ schließt es nach der eingestellten Zeit wieder. Im Kurzbefehl gibst du nur den Namen an. Fest dabei: <b>PKW</b> ({pkw} s hoch, siehe oben).</p>
-{zeilen or '<p class="muted">Noch keine eigenen Positionen.</p>'}
+    """Einstellungen: Positionen (Höhen) fürs Tor, beliebig viele – PKW und Automatik sind ganz normale Einträge. Im Kurzbefehl über das Feld position."""
+    auto = zeiten()[1]
+    klick = ("var d=document.getElementById('pos-neu'),f=d.querySelector('form'),b=this;d.open=true;f.name.value=b.dataset.n;f.sekunden.value=b.dataset.s;"
+             "f.zu_min.value=b.dataset.z;d.scrollIntoView({behavior:'smooth',block:'center'});f.sekunden.focus()")
+    def zeile(pid, name, sek, zu):
+        daten = f'data-n="{esc(name)}" data-s="{sek}" data-z="{fmt_min(zu) if zu else ""}"'
+        text = f"{sek} s hoch" + (f" · zu nach {fmt_min(zu)} min" if zu else "")
+        return (f'''<form method="post" class="zeile" style="margin:6px 0;justify-content:space-between"><input type="hidden" name="art" value="pos_weg"><input type="hidden" name="pid" value="{pid}">
+<span {daten} style="cursor:pointer;flex:1" onclick="{klick}"><b>{esc(name)}</b> <span class="muted">· {text}</span></span>
+<span class="zeile"><button type="button" class="grau" style="padding:6px 12px;min-height:36px" {daten} onclick="{klick}">Ändern</button><button class="rot" style="padding:6px 12px;min-height:36px">Löschen</button></span></form>''')
+    eigene = "".join(zeile(*r) for r in db().execute("SELECT id, name, sekunden, zu_min FROM positionen ORDER BY sekunden, name"))
+    return f"""<div class="box"><b>Positionen</b>
+<p class="muted">Eine Position ist eine Höhe: das Tor fährt so viele Sekunden hoch und bleibt dann stehen. Nur wenn du im Kurzbefehl zusätzlich „Automatik“ wählst, schließt es nach der angegebenen Zeit von selbst wieder. Im Kurzbefehl gibst du nur den Namen der Position an. Die Tasten <b>PKW</b> und <b>Automatik</b> auf der Startseite nehmen die Positionen mit diesen Namen.</p>
+{eigene or '<p class="muted">Noch keine Positionen.</p>'}
 <details id="pos-neu" style="margin-top:8px;border-top:1px solid #333;padding-top:8px"{' open' if offen else ''}><summary><b>＋ Neue Position hinzufügen</b> <span class="muted">(zum Ändern die Position oben antippen)</span></summary>
 <form method="post"><input type="hidden" name="art" value="pos_neu">
 <label>Name (z. B. Traktor)</label><input name="name" maxlength="30" autocapitalize="words" required>
 <label>Hochfahren: … Sekunden</label><input name="sekunden" inputmode="numeric" required>
-<label>Automatik schließt nach … Minuten <span class="muted">(leer = Standard, {fmt_min(auto)} min; auch 1,5 möglich)</span></label><input name="zu_min" inputmode="decimal">
+<label>Bei Automatik schließt das Tor nach … Minuten <span class="muted">(leer = Standard, {fmt_min(auto)} min; auch 1,5 möglich)</span></label><input name="zu_min" inputmode="decimal">
 <p><button>Position speichern</button></p></form></details></div>"""
 
 # ---------- Updates von GitHub ----------
