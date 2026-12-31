@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from flask import Flask, request, session, redirect, g, jsonify, abort, render_template_string, Response
 from werkzeug.security import generate_password_hash, check_password_hash
 
-VERSION = "2026.12.31-40"
+VERSION = "2026.12.31-41"
 UPDATE_STANDARD = "https://raw.githubusercontent.com/Fendt211/torsteuerung/main/tor.py"
 HIER = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HIER, "tor.db")
@@ -1218,10 +1218,18 @@ def kurzbefehl_hilfe(schluessel):
 <li>Pfeil aufklappen → Methode <b>POST</b>.</li>
 <li>Header hinzufügen: Schlüssel <code>X-Tor-Schluessel</code>, Wert <code>{s}</code></li>
 <li>Anfragetext <b>Formular</b>: Feld <code>tor</code> = <code>1</code> und Feld <code>aktion</code> = <code>auf</code>
- (oder <code>stop</code>, <code>zu</code>). Für die Abläufe stattdessen Feld <code>ablauf</code> = <code>pkw</code> oder <code>automatik</code>.
- Optional dazu das Feld <code>position</code> (z. B. <code>Traktor</code>, die Positionen legt der Admin in den Einstellungen an): bestimmt, wie weit das Tor hochfährt und bei „Automatik“ nach wie vielen Minuten es wieder schließt. Nur <code>position</code> ohne <code>ablauf</code> = hochfahren und stehen bleiben.
- Die Liste der Positionen zum Auswählen im Kurzbefehl: <code>{adresse}/api/positionen</code> (gleicher Header).</li>
-</ol><p class="muted">Pro Befehl einen Kurzbefehl anlegen, z. B. „Tor 1 auf“, „Tor 1 zu“. Siri: „Hey Siri, Tor 1 auf“.</p></div>{KOPIEREN_JS}"""
+ (oder <code>stop</code>, <code>zu</code>). Für die Tasten PKW und Automatik der Startseite stattdessen nur Feld <code>ablauf</code> = <code>pkw</code> oder <code>automatik</code>.</li>
+</ol><p class="muted">Pro Befehl einen Kurzbefehl anlegen, z. B. „Tor 1 auf“, „Tor 1 zu“. Siri: „Hey Siri, Tor 1 auf“.</p></div>
+<div class="box"><b>Ein Kurzbefehl mit Auswahl der Position</b>
+<p class="muted">Die Positionen (z. B. PKW, Traktor) legt der Admin in den Einstellungen unter „Positionen“ an. Mit <b>einem</b> Kurzbefehl wählst du beim Start aus, wie weit das Tor hochfahren soll:</p>
+<ol class="muted" style="padding-left:20px">
+<li>Neuer Kurzbefehl → Aktion <b>„Inhalte von URL abrufen“</b>. URL: <code>{adresse}/api/positionen</code>, Methode <b>GET</b>, Header <code>X-Tor-Schluessel</code> = <code>{s}</code>. Das holt die Namen der Positionen.</li>
+<li>Aktion <b>„Text aufteilen“</b> (Trennzeichen: Neue Zeilen) auf das Ergebnis, danach <b>„Aus Liste auswählen“</b>. Beim Start fragt dich der Kurzbefehl, welche Position.</li>
+<li>Aktion <b>„Inhalte von URL abrufen“</b>: URL <code>{adresse}/api/fahren</code>, Methode <b>POST</b>, derselbe Header, Anfragetext <b>Formular</b> mit dem Feld <code>position</code> = <b>Ausgewählter Eintrag</b> (die Variable aus Schritt 2).</li>
+</ol>
+<p class="muted"><b>Nur öffnen:</b> So fährt das Tor die gewählte Höhe hoch und bleibt stehen.<br>
+<b>Mit automatischem Schließen:</b> Zusätzlich das Feld <code>ablauf</code> = <code>automatik</code> eintragen. Dann schließt das Tor nach den Minuten, die bei der Position stehen (ohne Eintrag gilt die Zeit der Position „Automatik“).<br>
+Am besten legst du zwei Kurzbefehle an, z. B. „Tor Position“ und „Tor Automatik“. Siri: „Hey Siri, Tor Automatik“ – Siri fragt dann nach der Position.</p></div>{KOPIEREN_JS}"""
 
 @app.route("/konto", methods=["GET", "POST"])
 def konto():
