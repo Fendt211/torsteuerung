@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from flask import Flask, request, session, redirect, g, jsonify, abort, render_template_string, Response
 from werkzeug.security import generate_password_hash, check_password_hash
 
-VERSION = "2026.12.22-35"
+VERSION = "2026.12.31-36"
 UPDATE_STANDARD = "https://raw.githubusercontent.com/Fendt211/torsteuerung/main/tor.py"
 HIER = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HIER, "tor.db")
@@ -122,6 +122,7 @@ def init_db():
         c.execute("ALTER TABLE gast ADD COLUMN endgueltig INT DEFAULT 0")     # 1 = verfällt endgültig, nicht wieder freigebbar
     if "po_key" not in [r[1] for r in c.execute("PRAGMA table_info(benutzer)")]:
         c.execute("ALTER TABLE benutzer ADD COLUMN po_key TEXT")              # eigener Pushover-User-Key
+    c.execute("CREATE TABLE IF NOT EXISTS positionen(id INTEGER PRIMARY KEY, name TEXT UNIQUE COLLATE NOCASE, sekunden INT, zu_min INT)")   # benannte Öffnungshöhen (Sekunden hoch) mit eigener Zeit bis zum Schließen (Minuten, leer = Standard)
     c.execute("CREATE TABLE IF NOT EXISTS melden(empf INTEGER, quelle TEXT, PRIMARY KEY(empf, quelle))")   # wer meldet wem (quelle: 'gaeste' oder 'u:<id>')
     if "link_krypt" not in [r[1] for r in c.execute("PRAGMA table_info(gast)")]:
         c.execute("ALTER TABLE gast ADD COLUMN link_krypt TEXT")              # Gast-Token verschlüsselt, damit der Link erneut geteilt werden kann
@@ -172,6 +173,25 @@ def zeiten():
     except ValueError:
         pkw, auto = 15, 3
     return pkw, auto
+
+POS_RESERVIERT = ("pkw", "automatik", "auf", "stop", "zu")
+
+def positionen():
+    """Alle Positionen als Liste (Name, Sekunden hoch, Minuten bis zu oder None): „PKW“ aus den Einstellungen plus die selbst angelegten."""
+    lst = [("PKW", zeiten()[0], None)]
+    try:
+        lst += [(r[0], r[1], r[2]) for r in sqlite3.connect(DB).execute("SELECT name, sekunden, zu_min FROM positionen ORDER BY sekunden, name")]
+    except sqlite3.Error:
+        pass
+    return lst
+
+def position_finden(name):
+    """Position zum (tolerant eingegebenen) Namen: (Anzeigename, Sekunden, Minuten bis zu) oder None."""
+    n = (name or "").strip().lower()
+    for pos in positionen():
+        if pos[0].lower() == n:
+            return pos
+    return None
 
 def auto_hoch_s():
     """Wie lange die Automatik das Tor hochfahren lässt, bevor Stopp kommt (Sekunden)."""
@@ -330,20 +350,23 @@ class Steuerung:
             self.relais.druecken(gpio_taste(aktion))
             self.gewaehlt = (tor, time.monotonic())
 
-    def starte_ablauf(self, name, wer):
+    def starte_ablauf(self, name, wer, sek=None, label=None, zu_min=None):
         self.ablauf_stoppen()
         pkw, auto = zeiten()
+        pkw = sek or pkw                # eigene Position: so lange hochfahren
+        auto = zu_min or auto           # eigene Position: so lange offen lassen (Minuten)
+        label = label or NAMEN[name]
         if name == "pkw":
             schritte = [("fahren", 1, "auf"), ("warten", pkw), ("fahren", 1, "stop")]
         else:   # automatik
-            schritte = [("fahren", 1, "auf"), ("warten", auto_hoch_s()), ("fahren", 1, "stop"),
+            schritte = [("fahren", 1, "auf"), ("warten", sek or auto_hoch_s()), ("fahren", 1, "stop"),
                         ("warten", auto * 60), ("fahren", 1, "zu")]
 
         def lauf():
             for s in schritte:
                 if s[0] == "warten":
                     if self.abbruch.wait(s[1] * FAKTOR):
-                        protokoll(wer, f"Ablauf „{NAMEN[name]}“ abgebrochen", False)
+                        protokoll(wer, f"Ablauf „{label}“ abgebrochen", False)
                         return
                 else:
                     with self.sperre:
@@ -818,14 +841,20 @@ def tor_push(quelle, akteur_id, wer, text):
     except Exception as e:
         print("Push-Fehler:", e, file=sys.stderr)
 
-def ablauf_starten(name, wer, uid=None):
-    steuerung().starte_ablauf(name, wer)
-    protokoll(wer, f"Ablauf „{NAMEN[name]}“ gestartet")
+def ablauf_starten(name, wer, uid=None, pos=None):
+    """name: pkw oder automatik; pos: optional (Positionsname, Sekunden, Minuten bis zu) – dann gilt diese Höhe statt der Standardzeit."""
+    sek, label = (pos[1], f"{NAMEN[name]} · {pos[0]}") if pos else (None, NAMEN[name])
+    zu = pos[2] if pos else None
+    steuerung().starte_ablauf(name, wer, sek, label, zu)
+    protokoll(wer, f"Ablauf „{label}“ gestartet")
     if uid:
-        tor_push(f"u:{uid}", uid, wer, f"Ablauf „{NAMEN[name]}“ gestartet")
+        tor_push(f"u:{uid}", uid, wer, f"Ablauf „{label}“ gestartet")
     pkw, auto = zeiten()
-    return (f"PKW: Tor 1 öffnet, Stopp nach {pkw} s" if name == "pkw"
-            else f"Automatik: Tor 1 öffnet, schließt nach {auto} min wieder")
+    hoch = sek or (pkw if name == "pkw" else auto_hoch_s())
+    auto = zu or auto
+    wo = f" (Position {pos[0]})" if pos else ""
+    return (f"PKW{wo}: Tor 1 öffnet, Stopp nach {hoch} s" if name == "pkw"
+            else f"Automatik{wo}: Tor 1 öffnet {hoch} s, schließt nach {auto} min wieder")
 
 @app.route("/tor/ablauf", methods=["POST"])
 def tor_ablauf():
@@ -857,13 +886,19 @@ def api_fahren():
         fehler_merken(ip, "api")
         time.sleep(1)
         return jsonify(ok=False, fehler="Schlüssel ungültig."), 403
-    ablauf = d.get("ablauf")
-    if ablauf:
+    ablauf, posname = d.get("ablauf"), d.get("position")
+    if ablauf or posname:
+        ablauf = ablauf or "pkw"                       # nur Position angegeben: hochfahren und stoppen
         if ablauf not in ("pkw", "automatik"):
             return jsonify(ok=False, fehler="Unbekannter Ablauf."), 400
         if not (u["ablaeufe"] or u["admin"]):
             return jsonify(ok=False, fehler="Dafür hast du keine Freigabe."), 403
-        return jsonify(ok=True, text=ablauf_starten(ablauf, u["name"] + " (Kurzbefehl)", u["id"]))
+        pos = None
+        if posname:
+            pos = position_finden(posname)
+            if not pos:
+                return jsonify(ok=False, fehler=f"Position „{posname}“ gibt es nicht. Vorhanden: " + ", ".join(x[0] for x in positionen())), 400
+        return jsonify(ok=True, text=ablauf_starten(ablauf, u["name"] + " (Kurzbefehl)", u["id"], pos))
     tor, aktion = tor_aus(d), d.get("aktion")
     if not tor or aktion not in TASTEN:
         return jsonify(ok=False, fehler="tor (1 oder 2) und aktion (auf, stop, zu) angeben. Angekommen: tor=" + repr(d.get("tor")) + ", aktion=" + repr(d.get("aktion"))), 400
@@ -875,6 +910,20 @@ def api_fahren():
     protokoll(u["name"] + " (Kurzbefehl)", f"Tor {tor}: {NAMEN[aktion]}")
     tor_push(f"u:{u['id']}", u["id"], u["name"] + " (Kurzbefehl)", f"Tor {tor}: {NAMEN[aktion]}")
     return jsonify(ok=True, text=f"Tor {tor}: {NAMEN[aktion]}")
+
+@app.route("/api/positionen", methods=["GET", "POST"])
+def api_positionen():
+    """Für den Kurzbefehl: die vorhandenen Positionen, eine pro Zeile (zum Auswählen). Schlüssel wie bei /api/fahren."""
+    ip = request.remote_addr or "?"
+    s = (request.headers.get("X-Tor-Schluessel") or request.values.get("schluessel") or "").strip()
+    if fehlversuche(ip):
+        return Response("Zu viele Fehlversuche. Bitte 15 Minuten warten.", 429, mimetype="text/plain")
+    u = db().execute("SELECT 1 FROM benutzer WHERE schluessel=?", (schluessel_hash(s),)).fetchone() if len(s) >= 20 else None
+    if not u:
+        fehler_merken(ip, "api")
+        time.sleep(1)
+        return Response("Schlüssel ungültig.", 403, mimetype="text/plain")
+    return Response("\n".join(x[0] for x in positionen()), mimetype="text/plain")
 
 # ---------- Gastzugänge (z. B. für Lieferanten, höchstens 24 Stunden) ----------
 def gast_aus(token):
@@ -1139,7 +1188,9 @@ def kurzbefehl_hilfe(schluessel):
 <li>Pfeil aufklappen → Methode <b>POST</b>.</li>
 <li>Header hinzufügen: Schlüssel <code>X-Tor-Schluessel</code>, Wert <code>{s}</code></li>
 <li>Anfragetext <b>Formular</b>: Feld <code>tor</code> = <code>1</code> und Feld <code>aktion</code> = <code>auf</code>
- (oder <code>stop</code>, <code>zu</code>). Für die Abläufe stattdessen Feld <code>ablauf</code> = <code>pkw</code> oder <code>automatik</code>.</li>
+ (oder <code>stop</code>, <code>zu</code>). Für die Abläufe stattdessen Feld <code>ablauf</code> = <code>pkw</code> oder <code>automatik</code>.
+ Optional dazu das Feld <code>position</code> (z. B. <code>Traktor</code>, die Positionen legt der Admin in den Einstellungen an): bestimmt, wie weit das Tor hochfährt und bei „Automatik“ nach wie vielen Minuten es wieder schließt. Nur <code>position</code> ohne <code>ablauf</code> = hochfahren und stehen bleiben.
+ Die Liste der Positionen zum Auswählen im Kurzbefehl: <code>{adresse}/api/positionen</code> (gleicher Header).</li>
 </ol><p class="muted">Pro Befehl einen Kurzbefehl anlegen, z. B. „Tor 1 auf“, „Tor 1 zu“. Siri: „Hey Siri, Tor 1 auf“.</p></div>{KOPIEREN_JS}"""
 
 @app.route("/konto", methods=["GET", "POST"])
@@ -1401,6 +1452,31 @@ def einstellungen():
                 meldung = "<p class='ok'>Gespeichert.</p>"
             except ValueError:
                 meldung = "<p class='fehler'>Bitte gültige Werte eingeben (PKW 3–60 s, Automatik hochfahren 3–60 s, Automatik warten 1–30 min, Relais-IP im Format 192.168.x.x mit Schlüssel, Tastendruck 100–2000 ms, Pause 0–2000 ms, Adresse mit https://).</p>"
+        elif art == "pos_neu":
+            name = re.sub(r"\s+", " ", f.get("name", "")).strip()
+            try:
+                sek = int(f.get("sekunden", "").strip())
+                zu = int(f["zu_min"].strip()) if f.get("zu_min", "").strip() else None
+                if not 1 <= sek <= 120 or (zu is not None and not 1 <= zu <= 240):
+                    raise ValueError
+            except ValueError:
+                sek = None
+            if not name or len(name) > 30 or not re.fullmatch(r"[\wäöüÄÖÜß .\-]+", name):
+                meldung = "<p class='fehler'>Bitte einen Namen eingeben (höchstens 30 Zeichen, Buchstaben, Zahlen, Leerzeichen).</p>"
+            elif name.lower() in POS_RESERVIERT:
+                meldung = "<p class='fehler'>Dieser Name ist fest vergeben („PKW“) oder reserviert.</p>"
+            elif sek is None:
+                meldung = "<p class='fehler'>Hochfahren: 1–120 Sekunden. Schließen nach: 1–240 Minuten oder leer lassen.</p>"
+            else:
+                db().execute("INSERT INTO positionen(name,sekunden,zu_min) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET sekunden=excluded.sekunden, zu_min=excluded.zu_min", (name, sek, zu))
+                db().commit()
+                protokoll(g.user["name"], f"Position „{name}“: {sek} s" + (f", zu nach {zu} min" if zu else ""))
+                meldung = f"<p class='ok'>Position „{esc(name)}“ gespeichert.</p>"
+        elif art == "pos_weg":
+            db().execute("DELETE FROM positionen WHERE id=?", (f.get("pid", ""),))
+            db().commit()
+            protokoll(g.user["name"], "Position gelöscht")
+            meldung = "<p class='ok'>Position gelöscht.</p>"
         elif art == "push":
             tok, gespeichert = po_sauber(f.get("po_token", "")), meta_get("po_token").strip()
             g.push_token = tok if (f.get("aktion") == "test" or (tok and not re.fullmatch(r"[A-Za-z0-9]{20,40}", tok))) else ""
@@ -1465,6 +1541,7 @@ def einstellungen():
 <label>Adresse von unterwegs (für Gast-Links und den Kurzbefehl-Link in „Mein Konto“; leer = automatisch)</label><input name="adresse" placeholder="https://torsteuerung.xxxx.myfritz.net" value="{esc(meta_get('adresse'))}">
 <p><button>Speichern</button></p></form>
 <script>{{document.querySelectorAll('.reiter-btn').forEach(function(b){{b.onclick=function(){{document.querySelectorAll('.reiter-btn').forEach(function(x){{x.classList.toggle('an',x===b)}});document.querySelectorAll('.reiter-inhalt').forEach(function(d){{d.hidden=(d.id!==b.dataset.reiter)}});}};}});}}</script>
+{positionen_box(request.form.get("art") == "pos_neu")}
 <form method="post" class="box"><input type="hidden" name="art" value="push"><b>Push-Meldungen (Pushover)</b>
 <label>App-Token {'<span class="ok">(gespeichert)</span>' if meta_get("po_token").strip() else '<span class="muted">(noch nicht eingetragen)</span>'} <span class="muted">– derselbe wie in der Maschinen-App geht auch; leer lassen = unverändert</span></label>
 <input type="password" name="po_token" value="{esc(g.get('push_token', ''))}" autocomplete="off" autocapitalize="off" spellcheck="false" data-1p-ignore data-lpignore="true" placeholder="App-Token von pushover.net">
@@ -1474,6 +1551,23 @@ def einstellungen():
 <p class="muted">Version {VERSION}{' · Simulationsmodus (keine Relais)' if steuerung().relais.sim else ''}</p>
 {f'<p class="fehler">Relais-Fehler: {esc(steuerung().relais.fehler)}</p>' if steuerung().relais.fehler else ''}"""
     return seite("Einstellungen", inhalt)
+
+def positionen_box(offen=False):
+    """Einstellungen: benannte Öffnungshöhen mit eigener Schließzeit – im Kurzbefehl über das Feld position."""
+    pkw, auto = zeiten()
+    zeilen = "".join(
+        f"""<form method="post" class="zeile" style="margin:6px 0;justify-content:space-between"><input type="hidden" name="art" value="pos_weg"><input type="hidden" name="pid" value="{r[0]}">
+<span><b>{esc(r[1])}</b> <span class="muted">· {r[2]} s hoch · zu nach {str(r[3]) + ' min' if r[3] else 'Standard (' + str(auto) + ' min)'}</span></span><button class="rot" style="padding:6px 12px;min-height:36px">Löschen</button></form>"""
+        for r in db().execute("SELECT id, name, sekunden, zu_min FROM positionen ORDER BY sekunden, name"))
+    return f"""<div class="box"><b>Positionen (Kurzbefehl)</b>
+<p class="muted">Eine Position ist eine Höhe: das Tor fährt so viele Sekunden hoch und bleibt dann stehen. Bei „Automatik“ schließt es nach der eingestellten Zeit wieder. Im Kurzbefehl gibst du nur den Namen an. Fest dabei: <b>PKW</b> ({pkw} s hoch, siehe oben).</p>
+{zeilen or '<p class="muted">Noch keine eigenen Positionen.</p>'}
+<details style="margin-top:8px;border-top:1px solid #333;padding-top:8px"{' open' if offen else ''}><summary><b>＋ Neue Position hinzufügen</b> <span class="muted">(oder bestehende ändern)</span></summary>
+<form method="post"><input type="hidden" name="art" value="pos_neu">
+<label>Name (z. B. Traktor)</label><input name="name" maxlength="30" autocapitalize="words" required>
+<label>Hochfahren: … Sekunden</label><input name="sekunden" inputmode="numeric" required>
+<label>Automatik schließt nach … Minuten <span class="muted">(leer = Standard, {auto} min)</span></label><input name="zu_min" inputmode="numeric">
+<p><button>Position speichern</button></p></form></details></div>"""
 
 # ---------- Updates von GitHub ----------
 def version_tupel(v):
